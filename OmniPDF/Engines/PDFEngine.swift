@@ -127,7 +127,7 @@ final class PDFEngine {
             let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
             guard outDoc.write(to: tempURL) else { throw PDFEngineError.writeFailed }
             defer { try? FileManager.default.removeItem(at: tempURL) }
-            return try addPageNumbers(sourceURL: tempURL, position: .bottomCenter, prefix: "Page ", outputURL: outputURL)
+            return try self.addPageNumbers(sourceURL: tempURL, position: .bottomCenter, prefix: "Page ", outputURL: outputURL)
         } else {
             guard outDoc.write(to: outputURL) else { throw PDFEngineError.writeFailed }
             return outputURL
