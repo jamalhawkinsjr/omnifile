@@ -2,6 +2,20 @@
 
 Semua perubahan penting pada proyek **OmniPDF** dicatat di dokumen ini mengikuti format [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/).
 
+## [1.0.2] - 2026-12-27
+
+### Added
+- **Edit Text PDF bergaya Adobe Acrobat** ([`PDFEditorView.swift`](OmniPDF/Views/Workspaces/PDFEditorView.swift), [`PDFTextExtractorEngine.swift`](OmniPDF/Engines/PDFTextExtractorEngine.swift), [`PDFTextBlockModel.swift`](OmniPDF/Models/PDFTextBlockModel.swift)):
+  - Deteksi otomatis seluruh blok teks yang sudah ada pada halaman PDF (vector PDF via `PDFKit` + fallback otomatis **Apple Vision OCR** untuk PDF hasil scan) lengkap dengan kotak seleksi biru putus-putus.
+  - Tap blok teks mana saja untuk mengedit isi teks secara langsung (live preview 1:1 di atas halaman PDF), ubah jenis font (**Sans / Serif / Mono**), ukuran font (`8–48 pt`), **Bold / Italic / Underline**, rata teks (**Left / Center / Right**), dan warna teks.
+  - **Auto Background Color Matching**: mengambil sampel warna latar belakang asli di sekitar blok teks sehingga teks lama tertutup mulus (bahkan pada sel tabel berwarna) dan diganti dengan teks vektor baru yang tajam & selectable saat disimpan.
+  - Geser (*drag*) blok teks untuk memindahkan posisi, hapus blok teks lama, reset ke teks asli, atau tambah blok teks baru.
+
+## [1.0.1] - 2026-12-27
+
+### Fixed
+- Menambahkan build khusus **`OmniPDF-ESign-Sideload.ipa`** (tanpa `PlugIns/` & App Group mismatch, sudah ad-hoc signed, dan `LSRequiresIPhoneOS = true`) agar bisa langsung di-sign & install melalui **ESign, Feather, Scarlet, TrollStore, Sideloadly, SideStore, dan AltStore**.
+
 ## [1.0.0] - 2026-12-27
 
 ### Added

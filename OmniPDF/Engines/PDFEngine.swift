@@ -271,12 +271,13 @@ final class PDFEngine {
         return outputURL
     }
 
-    // MARK: - Bake Apple Pencil, Text Overlays, Signature & Permanent Redaction
+    // MARK: - Bake Apple Pencil, Acrobat Text Edits, Signature & Permanent Redaction
 
     func saveEdits(
         sourceURL: URL,
         drawingsByPage: [Int: PKDrawing],
-        textBoxesByPage: [Int: [PDFTextBoxOverlay]],
+        editedTextBlocksByPage: [Int: [EditablePDFTextBlock]] = [:],
+        textBoxesByPage: [Int: [PDFTextBoxOverlay]] = [:],
         redactionsByPage: [Int: [PDFRedactionOverlay]],
         signatureImage: UIImage?,
         signaturePageIndex: Int?,
@@ -307,6 +308,7 @@ final class PDFEngine {
                         pageRect: pageRect,
                         pageIndex: idx,
                         drawingsByPage: drawingsByPage,
+                        editedTextBlocksByPage: editedTextBlocksByPage,
                         textBoxesByPage: textBoxesByPage,
                         redactionsByPage: redactionsByPage,
                         signatureImage: signatureImage,
@@ -328,6 +330,7 @@ final class PDFEngine {
                     pageRect: pageRect,
                     pageIndex: idx,
                     drawingsByPage: drawingsByPage,
+                    editedTextBlocksByPage: editedTextBlocksByPage,
                     textBoxesByPage: textBoxesByPage,
                     redactionsByPage: redactionsByPage,
                     signatureImage: signatureImage,
@@ -436,19 +439,71 @@ final class PDFEngine {
         pageRect: CGRect,
         pageIndex: Int,
         drawingsByPage: [Int: PKDrawing],
+        editedTextBlocksByPage: [Int: [EditablePDFTextBlock]],
         textBoxesByPage: [Int: [PDFTextBoxOverlay]],
         redactionsByPage: [Int: [PDFRedactionOverlay]],
         signatureImage: UIImage?,
         signaturePageIndex: Int?,
         signatureNormalizedRect: CGRect?
     ) {
+        // 0. Acrobat-style Direct PDF Text Edits (Mask original text with sampled background + draw crisp vector text)
+        if let blocks = editedTextBlocksByPage[pageIndex] {
+            // Pass 1: Mask out original text rects for edited/moved/deleted native blocks
+            for block in blocks where block.hasChanges && !block.isNewBlock {
+                let orig = CGRect(
+                    x: block.originalNormalizedRect.origin.x * pageRect.width,
+                    y: block.originalNormalizedRect.origin.y * pageRect.height,
+                    width: block.originalNormalizedRect.width * pageRect.width,
+                    height: block.originalNormalizedRect.height * pageRect.height
+                ).insetBy(dx: -1.8, dy: -1.8)
+                block.backgroundColor.uiColor.setFill()
+                cgContext.fill(orig)
+            }
+
+            // Pass 2: Draw updated / newly inserted crisp selectable vector PDF text
+            for block in blocks where block.hasChanges && !block.isDeleted {
+                let targetRect = CGRect(
+                    x: block.currentNormalizedRect.origin.x * pageRect.width,
+                    y: block.currentNormalizedRect.origin.y * pageRect.height,
+                    width: max(block.currentNormalizedRect.width * pageRect.width, 40),
+                    height: max(block.currentNormalizedRect.height * pageRect.height, block.fontSize * 1.45)
+                )
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.alignment = block.alignment.nsAlignment
+                paragraph.lineBreakMode = .byWordWrapping
+
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .font: block.fontFamily.uiFont(size: block.fontSize, isBold: block.isBold, isItalic: block.isItalic),
+                    .foregroundColor: block.textColor.uiColor,
+                    .paragraphStyle: paragraph
+                ]
+                if block.isUnderlined {
+                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                }
+
+                let attributed = NSAttributedString(string: block.text, attributes: attrs)
+                let neededBounds = attributed.boundingRect(
+                    with: CGSize(width: targetRect.width, height: CGFloat.greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    context: nil
+                )
+                let drawRect = CGRect(
+                    x: targetRect.minX,
+                    y: targetRect.minY,
+                    width: max(targetRect.width, ceil(neededBounds.width)),
+                    height: max(targetRect.height, ceil(neededBounds.height) + 4)
+                )
+                attributed.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+            }
+        }
+
         // 1. Apple Pencil PKDrawing
         if let drawing = drawingsByPage[pageIndex], !drawing.bounds.isEmpty {
             let drawingImg = drawing.image(from: CGRect(origin: .zero, size: pageRect.size), scale: 2.0)
             drawingImg.draw(in: pageRect)
         }
 
-        // 2. Added Text Boxes
+        // 2. Legacy Simple Text Boxes
         if let boxes = textBoxesByPage[pageIndex] {
             for box in boxes {
                 let point = CGPoint(

@@ -139,12 +139,12 @@ struct ToolItem: Identifiable, Hashable {
         ToolItem(
             id: "edit",
             title: "Edit PDF",
-            subtitle: "Add text, draw with Apple Pencil, highlight & insert images.",
+            subtitle: "Edit existing PDF text like Acrobat, style fonts, move & draw with Pencil.",
             symbolName: "pencil.and.outline",
             colorHex: .purple,
             category: .edit,
             destination: .editor(initialMode: .annotate),
-            keywords: ["edit", "pencil", "draw", "annotate", "highlight", "text"]
+            keywords: ["edit", "acrobat", "pencil", "draw", "annotate", "highlight", "text", "font"]
         ),
         ToolItem(
             id: "sign",
