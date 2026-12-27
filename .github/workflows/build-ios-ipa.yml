@@ -15,17 +15,13 @@ on:
         options:
           - Release
           - Debug
-      include_share_extension:
-        description: "Include Share Extension (disable to use only 1 App ID on free Apple ID)"
-        type: boolean
-        default: true
 
 permissions:
   contents: write
 
 jobs:
   build-ipa:
-    name: Build Unsigned .ipa on macOS
+    name: Build iOS & iPadOS IPAs on macOS
     runs-on: macos-15
 
     steps:
@@ -41,21 +37,7 @@ jobs:
         run: brew install xcodegen
 
       - name: Generate clean Xcode project
-        run: |
-          if [ "${{ github.event.inputs.include_share_extension }}" = "false" ]; then
-            echo "Building main OmniPDF app only (1 App ID mode for Free Apple ID sideloading)..."
-            python3 - <<'PY'
-          from pathlib import Path
-          p = Path("project.yml")
-          txt = p.read_text()
-          idx = txt.find("    dependencies:")
-          ext_idx = txt.find("\n  OmniPDFShareExtension:")
-          if idx != -1 and ext_idx != -1:
-              txt = txt[:idx] + "\n"
-              p.write_text(txt)
-          PY
-          fi
-          xcodegen generate
+        run: xcodegen generate
 
       - name: Build OmniPDF (Unsigned for iOS & iPadOS)
         env:
@@ -73,7 +55,7 @@ jobs:
             DEVELOPMENT_TEAM="" \
             clean build
 
-      - name: Package .ipa for Sideloadly / AltStore / SideStore
+      - name: Package ESign / Sideload IPA (Clean, No PlugIns, Ad-Hoc Signed) & Full IPA
         env:
           BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
         run: |
@@ -82,23 +64,47 @@ jobs:
             echo "Error: OmniPDF.app not found at $APP_PATH"
             exit 1
           fi
-          mkdir -p dist/Payload
-          cp -R "$APP_PATH" dist/Payload/
-          cd dist
-          zip -r -9 ../OmniPDF-unsigned.ipa Payload
-          cd ..
-          ls -lh OmniPDF-unsigned.ipa
 
-      - name: Upload OmniPDF-unsigned.ipa artifact
+          # 1. Clean ESign / Feather / Scarlet / TrollStore / Sideloadly / SideStore IPA
+          # Strips PlugIns (.appex) and removes custom App Group entitlements, then ad-hoc signs
+          # so single-profile signers like ESign can re-sign & install cleanly.
+          rm -rf dist-esign
+          mkdir -p dist-esign/Payload
+          cp -R "$APP_PATH" dist-esign/Payload/
+          rm -rf dist-esign/Payload/OmniPDF.app/PlugIns
+          rm -rf dist-esign/Payload/OmniPDF.app/_CodeSignature
+          rm -f dist-esign/Payload/OmniPDF.app/embedded.mobileprovision
+          codesign --force --sign - --timestamp=none dist-esign/Payload/OmniPDF.app
+          (cd dist-esign && zip -r -9 ../OmniPDF-ESign-Sideload.ipa Payload)
+
+          # 2. Full IPA including Share Extension (for multi-App-ID / paid dev certs)
+          rm -rf dist-full
+          mkdir -p dist-full/Payload
+          cp -R "$APP_PATH" dist-full/Payload/
+          rm -rf dist-full/Payload/OmniPDF.app/_CodeSignature
+          rm -f dist-full/Payload/OmniPDF.app/embedded.mobileprovision
+          if [ -d dist-full/Payload/OmniPDF.app/PlugIns/OmniPDFShareExtension.appex ]; then
+            codesign --force --sign - --timestamp=none dist-full/Payload/OmniPDF.app/PlugIns/OmniPDFShareExtension.appex
+          fi
+          codesign --force --sign - --timestamp=none dist-full/Payload/OmniPDF.app
+          (cd dist-full && zip -r -9 ../OmniPDF-Full-WithExtension.ipa Payload)
+
+          ls -lh OmniPDF-ESign-Sideload.ipa OmniPDF-Full-WithExtension.ipa
+
+      - name: Upload IPA artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: OmniPDF-iOS-iPadOS-IPA
-          path: OmniPDF-unsigned.ipa
+          name: OmniPDF-iOS-iPadOS-IPAs
+          path: |
+            OmniPDF-ESign-Sideload.ipa
+            OmniPDF-Full-WithExtension.ipa
           retention-days: 90
 
       - name: Publish GitHub Release on version tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: OmniPDF-unsigned.ipa
+          files: |
+            OmniPDF-ESign-Sideload.ipa
+            OmniPDF-Full-WithExtension.ipa
           generate_release_notes: true

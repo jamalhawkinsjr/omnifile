@@ -103,12 +103,14 @@ Anda **tidak membutuhkan Mac** untuk mendapatkan file `.ipa` siap install di iPh
 2. Pilih workflow **Build iOS & iPadOS IPA (No Mac Needed)**:
    - Workflow berjalan otomatis setiap push ke branch `main`, atau klik **Run workflow** kapan saja.
    - **Tips Apple ID Gratis**: Akun Apple ID gratis memiliki batas **3 App ID aktif**. Jika Anda ingin OmniPDF hanya memakai **1 App ID**, matikan opsi `include_share_extension` saat menjalankan workflow manual.
-3. Setelah selesai (~2–4 menit), buka hasil run tersebut lalu download artifact **`OmniPDF-iOS-iPadOS-IPA`** (berisi **`OmniPDF-unsigned.ipa`**).
-   - Untuk merilis otomatis di tab **Releases**, buat tag versi: `git tag v1.0.0 && git push --tags`.
-4. **Install ke iPhone / iPad Anda**:
-   - **Via Sideloadly (Windows)**: Sambungkan iPhone/iPad via kabel USB → drag & drop `OmniPDF-unsigned.ipa` → masukkan Apple ID → klik **Start**.
-   - **Via SideStore / AltStore**: Kirim `OmniPDF-unsigned.ipa` ke aplikasi Files di iPhone/iPad → buka dengan SideStore/AltStore.
-5. Di iPhone/iPad: buka **Settings → General → VPN & Device Management**, pilih akun Apple ID Anda, lalu tap **Trust**. *(Aktifkan juga **Developer Mode** di **Settings → Privacy & Security → Developer Mode** pada iOS 16+).*
+3. Setelah selesai (~2 menit), download salah satu file `.ipa` dari **Releases** atau tab **Actions → Artifacts**:
+   - **`OmniPDF-ESign-Sideload.ipa`** *(Direkomendasikan untuk **ESign, Feather, Scarlet, TrollStore, Sideloadly, SideStore, AltStore** — bersih tanpa PlugIns/App Group mismatch dan sudah ad-hoc signed agar mudah di-resign).*
+   - **`OmniPDF-Full-WithExtension.ipa`** *(Termasuk Share Sheet Extension — untuk sertifikat developer / akun yang mendukung multi App ID).*
+4. **Install ke iPhone / iPad Anda (Minimal iOS 17.0 / iPadOS 17.0)**:
+   - **Via ESign / Feather / Scarlet**: Import **`OmniPDF-ESign-Sideload.ipa`** → tap **Signature** → pilih sertifikat aktif Anda → Sign & Install.
+   - **Via Sideloadly (Windows)**: Sambungkan iPhone/iPad via kabel USB → drag & drop `OmniPDF-ESign-Sideload.ipa` → masukkan Apple ID → klik **Start**.
+   - **Via SideStore / AltStore**: Kirim `OmniPDF-ESign-Sideload.ipa` ke aplikasi Files di iPhone/iPad → buka dengan SideStore/AltStore.
+5. Di iPhone/iPad: aktifkan **Developer Mode** (*Settings → Privacy & Security → Developer Mode*) dan tap **Trust** di *Settings → General → VPN & Device Management*.
 
 ---
 
