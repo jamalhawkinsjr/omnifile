@@ -450,26 +450,24 @@ final class PDFEngine {
     ) {
         // 0. Acrobat-style Direct PDF Text Edits (Mask original text with sampled background + draw crisp vector text in exact matched font)
         if let blocks = editedTextBlocksByPage[pageIndex] {
-            // Pass 1: Mask out original text rects for edited/moved/deleted native blocks
+            // Pass 1: Mask out original text rects tightly for edited/moved/deleted native blocks
             for block in blocks where block.hasChanges && !block.isNewBlock {
                 let orig = CGRect(
                     x: block.originalNormalizedRect.origin.x * pageRect.width,
                     y: block.originalNormalizedRect.origin.y * pageRect.height,
                     width: block.originalNormalizedRect.width * pageRect.width,
                     height: block.originalNormalizedRect.height * pageRect.height
-                ).insetBy(dx: -1.5, dy: -1.2)
+                ).insetBy(dx: -1.0, dy: -0.8)
                 block.backgroundColor.uiColor.setFill()
                 cgContext.fill(orig)
             }
 
-            // Pass 2: Draw updated / newly inserted crisp selectable vector PDF text
+            // Pass 2: Draw updated / newly inserted crisp selectable vector PDF text hugging exact text dimensions
             for block in blocks where block.hasChanges && !block.isDeleted {
-                let targetRect = CGRect(
-                    x: block.currentNormalizedRect.origin.x * pageRect.width,
-                    y: block.currentNormalizedRect.origin.y * pageRect.height,
-                    width: max(block.currentNormalizedRect.width * pageRect.width, 40),
-                    height: max(block.currentNormalizedRect.height * pageRect.height, block.fontSize * 1.4)
-                )
+                let originX = block.currentNormalizedRect.origin.x * pageRect.width
+                let originY = block.currentNormalizedRect.origin.y * pageRect.height
+                let availableW = max(pageRect.width - originX - 8, 24)
+
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.alignment = block.alignment.nsAlignment
                 paragraph.lineBreakMode = .byWordWrapping
@@ -485,15 +483,15 @@ final class PDFEngine {
 
                 let attributed = NSAttributedString(string: block.text, attributes: attrs)
                 let neededBounds = attributed.boundingRect(
-                    with: CGSize(width: targetRect.width, height: CGFloat.greatestFiniteMagnitude),
+                    with: CGSize(width: availableW, height: CGFloat.greatestFiniteMagnitude),
                     options: [.usesLineFragmentOrigin, .usesFontLeading],
                     context: nil
                 )
                 let drawRect = CGRect(
-                    x: targetRect.minX,
-                    y: targetRect.minY,
-                    width: max(targetRect.width, ceil(neededBounds.width)),
-                    height: max(targetRect.height, ceil(neededBounds.height) + 4)
+                    x: originX,
+                    y: originY,
+                    width: min(availableW, ceil(neededBounds.width) + 2),
+                    height: ceil(neededBounds.height) + 2
                 )
                 attributed.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
             }

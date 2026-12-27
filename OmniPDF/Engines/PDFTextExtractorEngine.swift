@@ -38,8 +38,8 @@ final class PDFTextExtractorEngine {
                 for sel in lineSelections {
                     let text = (sel.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { continue }
-                    let pdfBounds = sel.bounds(for: page)
-                    guard pdfBounds.width > 1.5, pdfBounds.height > 1.5 else { continue }
+                    let pdfBounds = Self.tightGlyphBounds(for: sel, on: page)
+                    guard pdfBounds.width > 1.0, pdfBounds.height > 1.0 else { continue }
 
                     // Normalize strictly against cropBox (top-left origin) -> 0.00px alignment with rendered page!
                     let normRect = CGRect(
@@ -48,7 +48,7 @@ final class PDFTextExtractorEngine {
                         width: min(1, pdfBounds.width / cropBox.width),
                         height: min(1, pdfBounds.height / cropBox.height)
                     )
-                    guard normRect.width > 0.004, normRect.height > 0.004 else { continue }
+                    guard normRect.width > 0.003, normRect.height > 0.003 else { continue }
 
                     let style = Self.identifyStyle(
                         from: sel.attributedString,
@@ -81,8 +81,8 @@ final class PDFTextExtractorEngine {
                 }
 
                 if !rawLines.isEmpty {
-                    let cleanLines = Self.mergeSameLineFragments(rawLines)
-                    return Self.mergeIntoParagraphs(cleanLines)
+                    // Keep each text line tight to its actual characters (only merge tiny horizontal kerning splits on the same line)
+                    return Self.mergeSameLineFragments(rawLines)
                 }
             }
 
@@ -97,6 +97,36 @@ final class PDFTextExtractorEngine {
                 fallbackMatch: fallbackFont
             )
         }.value
+    }
+
+    // MARK: - Character-Tight Glyph Bounds (Eliminates Oversized Whitespace Boxes)
+
+    private static func tightGlyphBounds(for selection: PDFSelection, on page: PDFPage) -> CGRect {
+        let fallback = selection.bounds(for: page)
+        guard let pageString = page.string as NSString?, pageString.length > 0 else {
+            return fallback
+        }
+
+        let rangeCount = selection.numberOfTextRanges(on: page)
+        guard rangeCount > 0 else { return fallback }
+
+        var tightRect = CGRect.null
+        for rIdx in 0..<rangeCount {
+            let nsRange = selection.range(at: rIdx, on: page)
+            guard nsRange.location != NSNotFound, nsRange.length > 0 else { continue }
+            let upper = min(nsRange.location + nsRange.length, pageString.length)
+            for charIdx in nsRange.location..<upper {
+                let codeUnit = pageString.character(at: charIdx)
+                if let scalar = UnicodeScalar(codeUnit), CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                    continue
+                }
+                let charRect = page.characterBounds(at: charIdx)
+                if charRect.width > 0.2 && charRect.height > 0.2 {
+                    tightRect = tightRect.isNull ? charRect : tightRect.union(charRect)
+                }
+            }
+        }
+        return tightRect.isNull ? fallback : tightRect
     }
 
     // MARK: - Direct CGPDFPage Font Resource Inspection

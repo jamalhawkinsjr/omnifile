@@ -2,6 +2,13 @@
 
 Semua perubahan penting pada proyek **OmniPDF** dicatat di dokumen ini mengikuti format [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/).
 
+## [1.0.5] - 2026-12-27
+
+### Improved
+- **Textbox Seukuran Teks Asli (Tight-Fit)** ([`PDFTextExtractorEngine.swift`](OmniPDF/Engines/PDFTextExtractorEngine.swift), [`PDFEditorView.swift`](OmniPDF/Views/Workspaces/PDFEditorView.swift), [`PDFEngine.swift`](OmniPDF/Engines/PDFEngine.swift)):
+  - Menghitung batas kotak teks per-karakter (`PDFPage.characterBounds(at:)`) tanpa spasi kosong berlebih atau penggabungan paragraf yang melebar.
+  - Textbox hasil edit dan `"New Text"` kini otomatis menyusut/melebar pas seukuran teks aslinya (bukan kotak besar 55% lebar halaman).
+
 ## [1.0.4] - 2026-12-27
 
 ### Improved & Added

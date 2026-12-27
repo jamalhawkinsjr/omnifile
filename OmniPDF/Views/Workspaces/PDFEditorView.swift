@@ -378,68 +378,69 @@ struct PDFEditorView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Clean, razor-sharp, pixel-aligned overlay: subtle hairlines when idle, crisp Acrobat frame when tapped.
+    /// Clean, razor-sharp, text-hugging overlay: every box matches the exact size of its text with zero excess whitespace.
     private func acrobatTextOverlayLayer(canvasSize: CGSize) -> some View {
         let scaleFactor = canvasSize.width / max(currentPageCropSize.width, 1)
 
         return ZStack(alignment: .topLeading) {
-            // Pass 1: Mask out original PDF text seamlessly for modified/moved/deleted blocks
+            // Pass 1: Mask out original PDF text tightly for modified/moved/deleted blocks
             ForEach(currentBlocks) { block in
                 if block.hasChanges && !block.isNewBlock {
-                    let origW = block.originalNormalizedRect.width * canvasSize.width + 3
-                    let origH = block.originalNormalizedRect.height * canvasSize.height + 2.5
+                    let origW = block.originalNormalizedRect.width * canvasSize.width + 2
+                    let origH = block.originalNormalizedRect.height * canvasSize.height + 1.5
                     Rectangle()
                         .fill(block.backgroundColor.swiftUIColor)
                         .frame(width: origW, height: origH)
                         .offset(
-                            x: block.originalNormalizedRect.minX * canvasSize.width - 1.5,
-                            y: block.originalNormalizedRect.minY * canvasSize.height - 1.25
+                            x: block.originalNormalizedRect.minX * canvasSize.width - 1,
+                            y: block.originalNormalizedRect.minY * canvasSize.height - 0.75
                         )
                 }
             }
 
-            // Pass 2: Crisp edited text preview + neat subtle outlines
+            // Pass 2: Tight text-hugging boxes + live preview text
             ForEach(currentBlocks) { block in
                 if !block.isDeleted {
                     let isSelected = (selectedBlockID == block.id && activeTool == .editText)
-                    let boxW = max(block.currentNormalizedRect.width * canvasSize.width, 28)
-                    let boxH = max(block.currentNormalizedRect.height * canvasSize.height, 14)
                     let posX = block.currentNormalizedRect.minX * canvasSize.width
                     let posY = block.currentNormalizedRect.minY * canvasSize.height
+                    let maxAllowedW = max(canvasSize.width - posX - 6, 40)
+                    let origW = max(block.currentNormalizedRect.width * canvasSize.width, 12)
+                    let origH = max(block.currentNormalizedRect.height * canvasSize.height, 10)
 
-                    ZStack(alignment: .topLeading) {
-                        if block.hasChanges {
-                            Text(block.text)
+                    Group {
+                        if block.hasChanges || block.isNewBlock {
+                            // Hug the exact edited/new text tightly (no giant fixed box!)
+                            Text(block.text.isEmpty ? " " : block.text)
                                 .font(Font(block.resolvedUIFont(scale: scaleFactor) as CTFont))
                                 .underline(block.isUnderlined)
                                 .foregroundStyle(block.textColor.swiftUIColor)
                                 .lineSpacing(0)
                                 .multilineTextAlignment(block.alignment.swiftUIAlignment)
-                                .frame(
-                                    minWidth: boxW,
-                                    alignment: block.alignment == .center ? .center : (block.alignment == .right ? .trailing : .leading)
-                                )
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        if activeTool == .editText && (showTextOutlines || isSelected) {
-                            if isSelected {
-                                // Clean Acrobat active selection frame with subtle corner dots
-                                RoundedRectangle(cornerRadius: 2)
-                                    .stroke(OmniTheme.brandRed, lineWidth: 1.5)
-                                    .background(OmniTheme.brandRed.opacity(0.05))
-                                    .frame(minWidth: boxW + 4, minHeight: boxH + 2)
-                                    .offset(x: -2, y: -1)
-                            } else {
-                                // Neat, whisper-thin non-cluttered guide outline
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .stroke(Color.gray.opacity(0.32), lineWidth: 0.6)
-                                    .frame(minWidth: boxW + 2, minHeight: boxH + 1)
-                                    .offset(x: -1, y: -0.5)
-                            }
+                                .fixedSize(horizontal: !block.text.contains("\n") && measuredTextWidth(block, scale: scaleFactor) <= maxAllowedW, vertical: true)
+                                .frame(maxWidth: maxAllowedW, alignment: block.alignment == .center ? .center : (block.alignment == .right ? .trailing : .leading))
+                                .padding(.horizontal, 1.5)
+                                .padding(.vertical, 0.5)
+                                .overlay {
+                                    if activeTool == .editText && (showTextOutlines || isSelected) {
+                                        RoundedRectangle(cornerRadius: 1.5)
+                                            .stroke(isSelected ? OmniTheme.brandRed : Color.gray.opacity(0.32), lineWidth: isSelected ? 1.3 : 0.6)
+                                            .background(isSelected ? OmniTheme.brandRed.opacity(0.05) : Color.clear)
+                                    }
+                                }
+                        } else {
+                            // Unedited existing PDF text: hug the exact character-tight glyph rect
+                            Color.clear
+                                .frame(width: origW, height: origH)
+                                .overlay {
+                                    if activeTool == .editText && (showTextOutlines || isSelected) {
+                                        RoundedRectangle(cornerRadius: 1.5)
+                                            .stroke(isSelected ? OmniTheme.brandRed : Color.gray.opacity(0.30), lineWidth: isSelected ? 1.3 : 0.6)
+                                            .background(isSelected ? OmniTheme.brandRed.opacity(0.05) : Color.clear)
+                                    }
+                                }
                         }
                     }
-                    .frame(minWidth: boxW, minHeight: boxH, alignment: .topLeading)
                     .contentShape(Rectangle())
                     .offset(x: posX, y: posY)
                     .onTapGesture {
@@ -461,8 +462,8 @@ struct PDFEditorView: View {
                                 let dx = value.translation.width / max(canvasSize.width, 1)
                                 let dy = value.translation.height / max(canvasSize.height, 1)
                                 var updated = start
-                                updated.origin.x = min(max(0, start.origin.x + dx), max(0, 1.0 - start.width))
-                                updated.origin.y = min(max(0, start.origin.y + dy), max(0, 1.0 - start.height))
+                                updated.origin.x = min(max(0, start.origin.x + dx), 0.96)
+                                updated.origin.y = min(max(0, start.origin.y + dy), 0.96)
                                 textBlocksByPage[currentPageIndex]?[idx].currentNormalizedRect = updated
                             }
                             .onEnded { _ in
@@ -474,6 +475,12 @@ struct PDFEditorView: View {
         }
         .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
         .allowsHitTesting(activeTool == .editText)
+    }
+
+    private func measuredTextWidth(_ block: EditablePDFTextBlock, scale: CGFloat) -> CGFloat {
+        let font = block.resolvedUIFont(scale: scale)
+        let size = (block.text as NSString).size(withAttributes: [.font: font])
+        return ceil(size.width) + 4
     }
 
     // MARK: - Neat iPadOS Right Typography Inspector
@@ -1054,14 +1061,18 @@ struct PDFEditorView: View {
 
     private func insertNewTextBlock() {
         let count = textBlocksByPage[currentPageIndex]?.filter(\.isNewBlock).count ?? 0
-        let newRect = CGRect(x: 0.14, y: min(0.18 + Double(count) * 0.08, 0.80), width: 0.55, height: 0.05)
         let defaultFont = currentBlocks.first?.fontFamily ?? .helveticaNeue
         let defaultSize = currentBlocks.first?.fontSize ?? 14
+        let sample = "New Text"
+        let measured = (sample as NSString).size(withAttributes: [.font: defaultFont.uiFont(size: defaultSize, isBold: false, isItalic: false)])
+        let normW = min(max(measured.width / max(currentPageCropSize.width, 1), 0.05), 0.5)
+        let normH = min(max(measured.height / max(currentPageCropSize.height, 1), 0.015), 0.1)
+        let newRect = CGRect(x: 0.14, y: min(0.18 + Double(count) * 0.05, 0.85), width: normW, height: normH)
         let block = EditablePDFTextBlock(
             pageIndex: currentPageIndex,
             originalNormalizedRect: newRect,
             originalText: "",
-            text: "New Text",
+            text: sample,
             fontFamily: defaultFont,
             exactPostScriptFontName: nil,
             detectedPDFOriginalFontName: nil,
