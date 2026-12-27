@@ -3,50 +3,69 @@ import PDFKit
 import UIKit
 import Vision
 
-/// Extracts editable text blocks (with original typography & auto-sampled page background color)
-/// from native PDF pages via PDFKit, automatically falling back to Apple Vision OCR on scanned pages.
+/// Extracts neat, pixel-aligned editable text blocks from PDF pages using `cropBox` coordinates,
+/// identifies the real embedded PDF fonts via `PDFSelection.attributedString` + `CGPDFPage` font dictionaries,
+/// samples actual page background colors, and falls back to Apple Vision OCR on scanned pages.
 final class PDFTextExtractorEngine {
     static let shared = PDFTextExtractorEngine()
     private init() {}
 
+    /// Renders a crisp, pixel-exact bitmap of a PDF page's `cropBox` for zero-offset overlay alignment in PDFEditorView.
+    func renderCrispPageImage(document: PDFDocument, pageIndex: Int, scale: CGFloat = 2.5) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            guard let page = document.page(at: pageIndex) else { return nil }
+            let cropBox = page.bounds(for: .cropBox)
+            guard cropBox.width > 0, cropBox.height > 0 else { return nil }
+            return Self.renderCropBoxImage(page: page, cropBox: cropBox, scale: scale)
+        }.value
+    }
+
     func extractBlocks(from document: PDFDocument, pageIndex: Int) async -> [EditablePDFTextBlock] {
         await Task.detached(priority: .userInitiated) {
             guard let page = document.page(at: pageIndex) else { return [] }
-            let mediaBox = page.bounds(for: .mediaBox)
-            guard mediaBox.width > 0, mediaBox.height > 0 else { return [] }
+            let cropBox = page.bounds(for: .cropBox)
+            guard cropBox.width > 0, cropBox.height > 0 else { return [] }
 
-            // Render a lightweight bitmap once for accurate background sampling (and Vision fallback if scanned)
-            let sampleImage = Self.renderPageImage(page: page, mediaBox: mediaBox, scale: 1.5)
+            let sampleImage = Self.renderCropBoxImage(page: page, cropBox: cropBox, scale: 1.5)
             let pixelSampler = sampleImage.flatMap { PageBackgroundSampler(image: $0) }
+            let embeddedPageFonts = Self.extractEmbeddedBaseFonts(from: page)
 
             // 1. Primary path: Native vector PDF text via PDFSelection.selectionsByLine()
-            if let fullSelection = page.selection(for: mediaBox) {
+            if let fullSelection = page.selection(for: cropBox) {
                 let lineSelections = fullSelection.selectionsByLine()
-                var blocks: [EditablePDFTextBlock] = []
+                var rawLines: [EditablePDFTextBlock] = []
 
                 for sel in lineSelections {
-                    let raw = (sel.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !raw.isEmpty else { continue }
+                    let text = (sel.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
                     let pdfBounds = sel.bounds(for: page)
-                    guard pdfBounds.width > 1, pdfBounds.height > 1 else { continue }
+                    guard pdfBounds.width > 1.5, pdfBounds.height > 1.5 else { continue }
 
-                    // Convert PDF bottom-left coordinates into normalized 0...1 top-left coordinates
+                    // Normalize strictly against cropBox (top-left origin) -> 0.00px alignment with rendered page!
                     let normRect = CGRect(
-                        x: max(0, min(1, (pdfBounds.minX - mediaBox.minX) / mediaBox.width)),
-                        y: max(0, min(1, 1.0 - ((pdfBounds.maxY - mediaBox.minY) / mediaBox.height))),
-                        width: min(1, pdfBounds.width / mediaBox.width),
-                        height: min(1, pdfBounds.height / mediaBox.height)
+                        x: max(0, min(1, (pdfBounds.minX - cropBox.minX) / cropBox.width)),
+                        y: max(0, min(1, 1.0 - ((pdfBounds.maxY - cropBox.minY) / cropBox.height))),
+                        width: min(1, pdfBounds.width / cropBox.width),
+                        height: min(1, pdfBounds.height / cropBox.height)
                     )
+                    guard normRect.width > 0.004, normRect.height > 0.004 else { continue }
 
-                    let style = Self.detectStyle(from: sel.attributedString, fallbackHeight: pdfBounds.height)
+                    let style = Self.identifyStyle(
+                        from: sel.attributedString,
+                        embeddedPageFonts: embeddedPageFonts,
+                        fallbackHeight: pdfBounds.height
+                    )
                     let bg = pixelSampler?.sampleBackgroundColor(around: normRect) ?? .white
 
-                    blocks.append(
+                    rawLines.append(
                         EditablePDFTextBlock(
                             pageIndex: pageIndex,
                             originalNormalizedRect: normRect,
-                            originalText: raw,
+                            originalText: text,
                             fontFamily: style.family,
+                            exactPostScriptFontName: style.exactPostScriptName,
+                            detectedPDFOriginalFontName: style.detectedOriginalName,
+                            fontMatchQuality: style.matchQuality,
                             fontSize: style.fontSize,
                             isBold: style.isBold,
                             isItalic: style.isItalic,
@@ -61,23 +80,111 @@ final class PDFTextExtractorEngine {
                     )
                 }
 
-                if !blocks.isEmpty {
-                    return Self.mergeIntoParagraphs(blocks)
+                if !rawLines.isEmpty {
+                    let cleanLines = Self.mergeSameLineFragments(rawLines)
+                    return Self.mergeIntoParagraphs(cleanLines)
                 }
             }
 
-            // 2. Fallback path: Scanned PDF / Image-only page -> Apple Vision OCR text block detection
+            // 2. Fallback path: Scanned PDF -> Apple Vision OCR text detection
             guard let cgImage = sampleImage?.cgImage else { return [] }
+            let fallbackFont = embeddedPageFonts.first.map { PDFFontMatcher.match(rawFontName: $0) }
             return Self.extractBlocksWithVision(
                 cgImage: cgImage,
-                mediaBox: mediaBox,
+                cropBox: cropBox,
                 pageIndex: pageIndex,
-                pixelSampler: pixelSampler
+                pixelSampler: pixelSampler,
+                fallbackMatch: fallbackFont
             )
         }.value
     }
 
-    // MARK: - Merge tightly stacked consecutive lines into clean Acrobat-style paragraph boxes
+    // MARK: - Direct CGPDFPage Font Resource Inspection
+
+    /// Reads real `/Resources -> /Font -> /BaseFont` names directly from the PDF page dictionary.
+    private static func extractEmbeddedBaseFonts(from page: PDFPage) -> [String] {
+        guard let cgPage = page.pageRef, let pageDict = cgPage.dictionary else { return [] }
+        var resourcesDict: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(pageDict, "Resources", &resourcesDict), let resources = resourcesDict else {
+            return []
+        }
+        var fontDict: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(resources, "Font", &fontDict), let fonts = fontDict else {
+            return []
+        }
+
+        final class Collector {
+            var names: [String] = []
+        }
+        let collector = Collector()
+        let info = Unmanaged.passUnretained(collector).toOpaque()
+
+        CGPDFDictionaryApplyFunction(fonts, { _, value, context in
+            guard let context else { return }
+            let box = Unmanaged<Collector>.fromOpaque(context).takeUnretainedValue()
+            var entryDict: CGPDFDictionaryRef?
+            if CGPDFObjectGetValue(value, .dictionary, &entryDict), let dict = entryDict {
+                var baseFontCString: UnsafePointer<Int8>?
+                if CGPDFDictionaryGetName(dict, "BaseFont", &baseFontCString), let cStr = baseFontCString {
+                    let name = String(cString: cStr)
+                    if !name.isEmpty && !box.names.contains(name) {
+                        box.names.append(name)
+                    }
+                }
+            }
+        }, info)
+
+        return collector.names
+    }
+
+    // MARK: - Clean Same-Line & Paragraph Grouping (Eliminates Overlapping Messy Boxes)
+
+    private static func mergeSameLineFragments(_ blocks: [EditablePDFTextBlock]) -> [EditablePDFTextBlock] {
+        let sorted = blocks.sorted {
+            if abs($0.originalNormalizedRect.midY - $1.originalNormalizedRect.midY) > 0.009 {
+                return $0.originalNormalizedRect.midY < $1.originalNormalizedRect.midY
+            }
+            return $0.originalNormalizedRect.minX < $1.originalNormalizedRect.minX
+        }
+
+        var merged: [EditablePDFTextBlock] = []
+        for item in sorted {
+            if var prev = merged.last {
+                let sameBaseline = abs(prev.originalNormalizedRect.midY - item.originalNormalizedRect.midY) < max(prev.originalNormalizedRect.height * 0.45, 0.008)
+                let horizontalGap = item.originalNormalizedRect.minX - prev.originalNormalizedRect.maxX
+                let closeHorizontally = horizontalGap >= -0.01 && horizontalGap <= 0.028
+                let compatibleFont = abs(prev.fontSize - item.fontSize) <= 1.5 && prev.fontFamily == item.fontFamily
+
+                if sameBaseline && closeHorizontally && compatibleFont {
+                    let unionRect = prev.originalNormalizedRect.union(item.originalNormalizedRect)
+                    let spacer = horizontalGap > 0.003 ? " " : ""
+                    prev = EditablePDFTextBlock(
+                        pageIndex: prev.pageIndex,
+                        originalNormalizedRect: unionRect,
+                        originalText: prev.originalText + spacer + item.originalText,
+                        fontFamily: prev.fontFamily,
+                        exactPostScriptFontName: prev.exactPostScriptFontName,
+                        detectedPDFOriginalFontName: prev.detectedPDFOriginalFontName,
+                        fontMatchQuality: prev.fontMatchQuality,
+                        fontSize: prev.fontSize,
+                        isBold: prev.isBold,
+                        isItalic: prev.isItalic,
+                        isUnderlined: prev.isUnderlined,
+                        alignment: prev.alignment,
+                        textColor: prev.textColor,
+                        backgroundColor: prev.backgroundColor,
+                        isNewBlock: false,
+                        isDeleted: false,
+                        isFromOCR: prev.isFromOCR
+                    )
+                    merged[merged.count - 1] = prev
+                    continue
+                }
+            }
+            merged.append(item)
+        }
+        return merged
+    }
 
     private static func mergeIntoParagraphs(_ lines: [EditablePDFTextBlock]) -> [EditablePDFTextBlock] {
         let sorted = lines.sorted {
@@ -90,20 +197,25 @@ final class PDFTextExtractorEngine {
         var merged: [EditablePDFTextBlock] = []
         for line in sorted {
             if var prev = merged.last {
-                let sameColumn = abs(prev.originalNormalizedRect.minX - line.originalNormalizedRect.minX) < 0.025
+                let sameColumn = abs(prev.originalNormalizedRect.minX - line.originalNormalizedRect.minX) < 0.022
                 let verticalGap = line.originalNormalizedRect.minY - prev.originalNormalizedRect.maxY
-                let maxAllowedGap = max(prev.originalNormalizedRect.height * 0.75, 0.012)
-                let similarFont = abs(prev.fontSize - line.fontSize) <= 1.5 && prev.isBold == line.isBold && prev.fontFamily == line.fontFamily
-                let reasonableWidth = prev.originalNormalizedRect.width > 0.25 && line.originalNormalizedRect.width > 0.15
+                let maxGap = max(prev.originalNormalizedRect.height * 0.65, 0.011)
+                let sameStyle = abs(prev.fontSize - line.fontSize) <= 1.0
+                    && prev.isBold == line.isBold
+                    && prev.isItalic == line.isItalic
+                    && prev.fontFamily == line.fontFamily
+                let paragraphWidth = prev.originalNormalizedRect.width > 0.28 && line.originalNormalizedRect.width > 0.14
 
-                if sameColumn && verticalGap >= -0.005 && verticalGap <= maxAllowedGap && similarFont && reasonableWidth {
+                if sameColumn && verticalGap >= -0.004 && verticalGap <= maxGap && sameStyle && paragraphWidth {
                     let unionRect = prev.originalNormalizedRect.union(line.originalNormalizedRect)
-                    let combinedText = prev.originalText + "\n" + line.originalText
                     prev = EditablePDFTextBlock(
                         pageIndex: prev.pageIndex,
                         originalNormalizedRect: unionRect,
-                        originalText: combinedText,
+                        originalText: prev.originalText + "\n" + line.originalText,
                         fontFamily: prev.fontFamily,
+                        exactPostScriptFontName: prev.exactPostScriptFontName,
+                        detectedPDFOriginalFontName: prev.detectedPDFOriginalFontName,
+                        fontMatchQuality: prev.fontMatchQuality,
                         fontSize: prev.fontSize,
                         isBold: prev.isBold,
                         isItalic: prev.isItalic,
@@ -124,10 +236,13 @@ final class PDFTextExtractorEngine {
         return merged
     }
 
-    // MARK: - Style Detection from PDFSelection.attributedString
+    // MARK: - Dominant Font & Color Identification
 
-    private struct DetectedStyle {
+    private struct IdentifiedStyle {
         var family: PDFFontFamily
+        var exactPostScriptName: String?
+        var detectedOriginalName: String
+        var matchQuality: FontMatchQuality
         var fontSize: CGFloat
         var isBold: Bool
         var isItalic: Bool
@@ -135,45 +250,73 @@ final class PDFTextExtractorEngine {
         var textColor: RGBAColor
     }
 
-    private static func detectStyle(from attributed: NSAttributedString?, fallbackHeight: CGFloat) -> DetectedStyle {
-        let clampedFallback = min(max(round(fallbackHeight * 0.78), 9), 40)
+    private static func identifyStyle(
+        from attributed: NSAttributedString?,
+        embeddedPageFonts: [String],
+        fallbackHeight: CGFloat
+    ) -> IdentifiedStyle {
+        let clampedFallback = min(max(round(fallbackHeight * 0.78), 8), 48)
         guard let attr = attributed, attr.length > 0 else {
-            return DetectedStyle(family: .sans, fontSize: clampedFallback, isBold: false, isItalic: false, isUnderlined: false, textColor: .black)
+            let fallbackName = embeddedPageFonts.first ?? "HelveticaNeue"
+            let m = PDFFontMatcher.match(rawFontName: fallbackName)
+            return IdentifiedStyle(
+                family: m.family,
+                exactPostScriptName: m.exactInstalledPostScriptName,
+                detectedOriginalName: m.cleanedOriginalName,
+                matchQuality: m.quality,
+                fontSize: clampedFallback,
+                isBold: m.isBold,
+                isItalic: m.isItalic,
+                isUnderlined: false,
+                textColor: .black
+            )
         }
-        let attrs = attr.attributes(at: 0, effectiveRange: nil)
 
-        var family: PDFFontFamily = .sans
+        // Find the longest non-whitespace attributed run so leading spaces never skew font detection
+        var bestAttrs: [NSAttributedString.Key: Any] = attr.attributes(at: 0, effectiveRange: nil)
+        var bestLength = 0
+        attr.enumerateAttributes(in: NSRange(location: 0, length: attr.length), options: []) { attrs, range, _ in
+            let sub = (attr.string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            if sub.count > bestLength {
+                bestLength = sub.count
+                bestAttrs = attrs
+            }
+        }
+
         var fontSize: CGFloat = clampedFallback
-        var isBold = false
-        var isItalic = false
+        var rawFontName = embeddedPageFonts.first ?? "HelveticaNeue"
+        var traits: UIFontDescriptor.SymbolicTraits = []
 
-        if let font = attrs[.font] as? UIFont {
+        if let font = bestAttrs[.font] as? UIFont {
             fontSize = min(max(round(font.pointSize), 8), 48)
-            let name = font.fontName.lowercased()
-            let traits = font.fontDescriptor.symbolicTraits
-            isBold = traits.contains(.traitBold) || name.contains("bold") || name.contains("semibold") || name.contains("heavy")
-            isItalic = traits.contains(.traitItalic) || name.contains("italic") || name.contains("oblique")
-            if name.contains("times") || name.contains("serif") || name.contains("georgia") || name.contains("garamond") {
-                family = .serif
-            } else if name.contains("courier") || name.contains("mono") || name.contains("menlo") || name.contains("consolas") {
-                family = .mono
+            rawFontName = font.fontName
+            traits = font.fontDescriptor.symbolicTraits
+
+            // If PDFKit returned a generic fallback font, prefer matching an embedded BaseFont from the page
+            let lowerName = rawFontName.lowercased()
+            if (lowerName.hasPrefix(".") || lowerName == "helvetica") && !embeddedPageFonts.isEmpty {
+                if let better = embeddedPageFonts.first(where: { !PDFFontMatcher.cleanPDFSubsetPrefix($0).isEmpty }) {
+                    rawFontName = better
+                }
             }
         }
 
-        let isUnderlined = (attrs[.underlineStyle] as? Int ?? 0) != 0
+        let matched = PDFFontMatcher.match(rawFontName: rawFontName, traits: traits)
+        let isUnderlined = (bestAttrs[.underlineStyle] as? Int ?? 0) != 0
+
         var textColor = RGBAColor.black
-        if let uiColor = attrs[.foregroundColor] as? UIColor {
-            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
-            if uiColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
-                textColor = RGBAColor(r: Double(r), g: Double(g), b: Double(b), a: Double(a))
-            }
+        if let uiColor = bestAttrs[.foregroundColor] as? UIColor {
+            textColor = RGBAColor(uiColor: uiColor)
         }
 
-        return DetectedStyle(
-            family: family,
+        return IdentifiedStyle(
+            family: matched.family,
+            exactPostScriptName: matched.exactInstalledPostScriptName,
+            detectedOriginalName: matched.cleanedOriginalName,
+            matchQuality: matched.quality,
             fontSize: fontSize,
-            isBold: isBold,
-            isItalic: isItalic,
+            isBold: matched.isBold,
+            isItalic: matched.isItalic,
             isUnderlined: isUnderlined,
             textColor: textColor
         )
@@ -183,9 +326,10 @@ final class PDFTextExtractorEngine {
 
     private static func extractBlocksWithVision(
         cgImage: CGImage,
-        mediaBox: CGRect,
+        cropBox: CGRect,
         pageIndex: Int,
-        pixelSampler: PageBackgroundSampler?
+        pixelSampler: PageBackgroundSampler?,
+        fallbackMatch: PDFFontMatcher.MatchResult?
     ) -> [EditablePDFTextBlock] {
         var observations: [VNRecognizedTextObservation] = []
         let request = VNRecognizeTextRequest { req, _ in
@@ -208,13 +352,16 @@ final class PDFTextExtractorEngine {
                 width: box.width,
                 height: box.height
             )
-            let estFontSize = min(max(round(normRect.height * mediaBox.height * 0.78), 9), 38)
+            let estFontSize = min(max(round(normRect.height * cropBox.height * 0.78), 9), 38)
             let bg = pixelSampler?.sampleBackgroundColor(around: normRect) ?? .white
             return EditablePDFTextBlock(
                 pageIndex: pageIndex,
                 originalNormalizedRect: normRect,
                 originalText: text,
-                fontFamily: .sans,
+                fontFamily: fallbackMatch?.family ?? .helveticaNeue,
+                exactPostScriptFontName: nil,
+                detectedPDFOriginalFontName: fallbackMatch?.cleanedOriginalName ?? "Scanned Text",
+                fontMatchQuality: .ocrDetected,
                 fontSize: estFontSize,
                 isBold: false,
                 isItalic: false,
@@ -229,18 +376,20 @@ final class PDFTextExtractorEngine {
         }
     }
 
-    private static func renderPageImage(page: PDFPage, mediaBox: CGRect, scale: CGFloat) -> UIImage? {
-        let size = CGSize(width: max(mediaBox.width * scale, 1), height: max(mediaBox.height * scale, 1))
+    private static func renderCropBoxImage(page: PDFPage, cropBox: CGRect, scale: CGFloat) -> UIImage? {
+        let size = CGSize(width: max(cropBox.width * scale, 1), height: max(cropBox.height * scale, 1))
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1.0
         fmt.opaque = true
         return UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
             UIColor.white.setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
+            ctx.cgContext.saveGState()
             ctx.cgContext.scaleBy(x: scale, y: scale)
-            ctx.cgContext.translateBy(x: 0, y: mediaBox.height)
+            ctx.cgContext.translateBy(x: -cropBox.minX, y: cropBox.maxY)
             ctx.cgContext.scaleBy(x: 1.0, y: -1.0)
-            page.draw(with: .mediaBox, to: ctx.cgContext)
+            page.draw(with: .cropBox, to: ctx.cgContext)
+            ctx.cgContext.restoreGState()
         }
     }
 }

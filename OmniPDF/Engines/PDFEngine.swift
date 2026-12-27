@@ -292,20 +292,21 @@ final class PDFEngine {
             let outDoc = PDFDocument()
             for idx in 0..<doc.pageCount {
                 guard let page = doc.page(at: idx) else { continue }
-                let pageRect = page.bounds(for: .mediaBox)
+                let cropBox = page.bounds(for: .cropBox)
+                let localRect = CGRect(origin: .zero, size: cropBox.size)
                 let scale: CGFloat = 200.0 / 72.0
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = 1.0
-                let pixelSize = CGSize(width: pageRect.width * scale, height: pageRect.height * scale)
+                let pixelSize = CGSize(width: localRect.width * scale, height: localRect.height * scale)
                 let img = UIGraphicsImageRenderer(size: pixelSize, format: format).image { ctx in
                     UIColor.white.setFill()
                     ctx.fill(CGRect(origin: .zero, size: pixelSize))
                     ctx.cgContext.saveGState()
                     ctx.cgContext.scaleBy(x: scale, y: scale)
-                    drawPDFPageInUIKitCoords(page: page, in: ctx.cgContext, pageRect: pageRect)
+                    drawPDFPageInUIKitCoords(page: page, in: ctx.cgContext, cropBox: cropBox)
                     drawOverlays(
                         in: ctx.cgContext,
-                        pageRect: pageRect,
+                        pageRect: localRect,
                         pageIndex: idx,
                         drawingsByPage: drawingsByPage,
                         editedTextBlocksByPage: editedTextBlocksByPage,
@@ -416,21 +417,22 @@ final class PDFEngine {
         return renderer.pdfData { ctx in
             for idx in 0..<doc.pageCount {
                 guard let page = doc.page(at: idx) else { continue }
-                let pageRect = page.bounds(for: .mediaBox)
-                ctx.beginPage(withBounds: pageRect, pageInfo: [:])
-                drawPDFPageInUIKitCoords(page: page, in: ctx.cgContext, pageRect: pageRect)
-                overlayDrawer(ctx.cgContext, pageRect, idx)
+                let cropBox = page.bounds(for: .cropBox)
+                let localRect = CGRect(origin: .zero, size: cropBox.size)
+                ctx.beginPage(withBounds: localRect, pageInfo: [:])
+                drawPDFPageInUIKitCoords(page: page, in: ctx.cgContext, cropBox: cropBox)
+                overlayDrawer(ctx.cgContext, localRect, idx)
             }
         }
     }
 
-    private func drawPDFPageInUIKitCoords(page: PDFPage, in cgContext: CGContext, pageRect: CGRect) {
+    private func drawPDFPageInUIKitCoords(page: PDFPage, in cgContext: CGContext, cropBox: CGRect) {
         cgContext.saveGState()
         UIColor.white.setFill()
-        cgContext.fill(pageRect)
-        cgContext.translateBy(x: 0, y: pageRect.height)
+        cgContext.fill(CGRect(origin: .zero, size: cropBox.size))
+        cgContext.translateBy(x: -cropBox.minX, y: cropBox.maxY)
         cgContext.scaleBy(x: 1.0, y: -1.0)
-        page.draw(with: .mediaBox, to: cgContext)
+        page.draw(with: .cropBox, to: cgContext)
         cgContext.restoreGState()
     }
 
@@ -446,7 +448,7 @@ final class PDFEngine {
         signaturePageIndex: Int?,
         signatureNormalizedRect: CGRect?
     ) {
-        // 0. Acrobat-style Direct PDF Text Edits (Mask original text with sampled background + draw crisp vector text)
+        // 0. Acrobat-style Direct PDF Text Edits (Mask original text with sampled background + draw crisp vector text in exact matched font)
         if let blocks = editedTextBlocksByPage[pageIndex] {
             // Pass 1: Mask out original text rects for edited/moved/deleted native blocks
             for block in blocks where block.hasChanges && !block.isNewBlock {
@@ -455,7 +457,7 @@ final class PDFEngine {
                     y: block.originalNormalizedRect.origin.y * pageRect.height,
                     width: block.originalNormalizedRect.width * pageRect.width,
                     height: block.originalNormalizedRect.height * pageRect.height
-                ).insetBy(dx: -1.8, dy: -1.8)
+                ).insetBy(dx: -1.5, dy: -1.2)
                 block.backgroundColor.uiColor.setFill()
                 cgContext.fill(orig)
             }
@@ -466,14 +468,14 @@ final class PDFEngine {
                     x: block.currentNormalizedRect.origin.x * pageRect.width,
                     y: block.currentNormalizedRect.origin.y * pageRect.height,
                     width: max(block.currentNormalizedRect.width * pageRect.width, 40),
-                    height: max(block.currentNormalizedRect.height * pageRect.height, block.fontSize * 1.45)
+                    height: max(block.currentNormalizedRect.height * pageRect.height, block.fontSize * 1.4)
                 )
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.alignment = block.alignment.nsAlignment
                 paragraph.lineBreakMode = .byWordWrapping
 
                 var attrs: [NSAttributedString.Key: Any] = [
-                    .font: block.fontFamily.uiFont(size: block.fontSize, isBold: block.isBold, isItalic: block.isItalic),
+                    .font: block.resolvedUIFont(scale: 1.0),
                     .foregroundColor: block.textColor.uiColor,
                     .paragraphStyle: paragraph
                 ]

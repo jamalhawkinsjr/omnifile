@@ -2,6 +2,18 @@
 
 Semua perubahan penting pada proyek **OmniPDF** dicatat di dokumen ini mengikuti format [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/).
 
+## [1.0.4] - 2026-12-27
+
+### Improved & Added
+- **Tampilan Edit Text PDF Jauh Lebih Rapi & Presisi 1:1 (0px Meleset)** ([`PDFEditorView.swift`](OmniPDF/Views/Workspaces/PDFEditorView.swift)):
+  - Mengganti `PDFView` (yang menambah margin internal penyebab kotak seleksi bergeser) dengan render bitmap retina `cropBox` presisi 1:1 + kontrol **Zoom 100%–250%** & pan.
+  - Menghilangkan kotak biru ramai di seluruh halaman: blok non-aktif kini memakai garis bantu tipis halus, hanya blok yang di-tap yang disorot rapi; dock edit di iPhone dibuat ringkas dengan drawer format yang dapat dibuka/tutup agar layar PDF tetap lega.
+  - Penggabungan fragmen teks satu baris & paragraf lebih rapi di [`PDFTextExtractorEngine.swift`](OmniPDF/Engines/PDFTextExtractorEngine.swift).
+- **Identifikasi Font PDF Asli (`PDFFontMatcher` + `CGPDFPage` BaseFont)**:
+  - Membaca kamus font `/Resources -> /Font -> /BaseFont` pada halaman PDF + `attributedString` dominan, menghilangkan prefix subset (`ABCDEF+`), lalu mencocokkan otomatis ke font iOS yang persis sama (*Exact Font Match*) atau paling mendekati (*Calibri → SF Pro, Cambria → Charter, Garamond → Baskerville, Roboto/Open Sans → Helvetica Neue*, dll.) beserta indikator nama font asli PDF.
+- **25 Pilihan Font Lengkap + Custom Color Picker** ([`FontPickerSheet.swift`](OmniPDF/Views/Components/FontPickerSheet.swift), [`PDFTextBlockModel.swift`](OmniPDF/Models/PDFTextBlockModel.swift)):
+  - 25 font native iOS/iPadOS dikelompokkan dalam **Sans-Serif (11)**, **Serif (9)**, **Monospace (2)**, dan **Script & Display (3)** dengan pencarian & live preview langsung di font aslinya, plus 8 warna preset & `ColorPicker` bebas.
+
 ## [1.0.3] - 2026-12-27
 
 ### Fixed

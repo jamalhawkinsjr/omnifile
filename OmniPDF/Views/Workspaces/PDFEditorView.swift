@@ -19,6 +19,7 @@ struct PDFEditorView: View {
 
     enum ActiveSheet: Identifiable {
         case filePicker
+        case fontPicker
         case signature
         case watermark
         case ocrResult
@@ -29,13 +30,16 @@ struct PDFEditorView: View {
     @State private var selectedFile: WorkspaceFile?
     @State private var pdfDocument: PDFDocument?
     @State private var currentPageIndex: Int = 0
-    @State private var currentPageAspectRatio: CGFloat = 595.2 / 841.8
+    @State private var currentPageCropSize: CGSize = CGSize(width: 595.2, height: 841.8)
+    @State private var renderedPageImage: UIImage?
+    @State private var zoomScale: CGFloat = 1.0
 
     // Acrobat-style direct text editing state (per page)
     @State private var textBlocksByPage: [Int: [EditablePDFTextBlock]] = [:]
     @State private var selectedBlockID: UUID?
     @State private var isExtractingText = false
     @State private var showTextOutlines = true
+    @State private var showCompactStyleDrawer = false
     @State private var dragStartRect: CGRect?
 
     // Pencil, Redaction & Signature overlays
@@ -45,7 +49,7 @@ struct PDFEditorView: View {
     @State private var signatureImage: UIImage?
     @State private var signaturePageIndex: Int?
 
-    // Tool Sheets & Inputs
+    // Unified sheet & status
     @State private var activeSheet: ActiveSheet?
     @State private var watermarkText = "CONFIDENTIAL"
     @State private var ocrExtractedText: String?
@@ -87,6 +91,11 @@ struct PDFEditorView: View {
         textBlocksByPage.values.flatMap { $0 }.filter(\.hasChanges).count
     }
 
+    private var currentAspectRatio: CGFloat {
+        guard currentPageCropSize.height > 0 else { return 595.2 / 841.8 }
+        return currentPageCropSize.width / currentPageCropSize.height
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if selectedFile != nil {
@@ -103,8 +112,8 @@ struct PDFEditorView: View {
                             documentCanvasStage(doc: doc)
                             if activeTool == .editText {
                                 Divider()
-                                acrobatTextInspectorPanel
-                                    .frame(width: 310)
+                                iPadTypographyInspector
+                                    .frame(width: 316)
                             }
                         }
                     } else {
@@ -112,8 +121,7 @@ struct PDFEditorView: View {
                             documentCanvasStage(doc: doc)
                             if activeTool == .editText {
                                 Divider()
-                                acrobatTextInspectorPanel
-                                    .frame(maxHeight: selectedBlockBinding != nil ? 285 : 88)
+                                iPhoneCompactEditDock
                             }
                         }
                     }
@@ -133,7 +141,6 @@ struct PDFEditorView: View {
                     if imported.format == .pdf {
                         loadPDF(file: imported)
                     } else if imported.format.category == .image {
-                        // Auto-wrap picked image into a 1-page PDF so it can be edited/signed/OCR'd immediately
                         let outURL = appState.uniqueDestinationURL(for: imported.url.deletingPathExtension().lastPathComponent + ".pdf")
                         if let pdfURL = try? ImageConverterEngine.shared.convertImage(
                             sourceURL: imported.url,
@@ -149,6 +156,24 @@ struct PDFEditorView: View {
                         }
                     } else {
                         errorMessage = "Please select a PDF file (or an image to edit as PDF)."
+                    }
+                }
+            case .fontPicker:
+                if let binding = selectedBlockBinding {
+                    let b = binding.wrappedValue
+                    FontPickerSheet(
+                        selectedFamily: b.fontFamily,
+                        detectedPDFOriginalName: b.detectedPDFOriginalFontName,
+                        matchQuality: b.fontMatchQuality,
+                        isBold: b.isBold,
+                        isItalic: b.isItalic
+                    ) { chosenFamily in
+                        var updated = binding.wrappedValue
+                        updated.fontFamily = chosenFamily
+                        updated.exactPostScriptFontName = nil
+                        updated.fontMatchQuality = .manual
+                        updated.styleWasEdited = true
+                        binding.wrappedValue = updated
                     }
                 }
             case .signature:
@@ -175,7 +200,7 @@ struct PDFEditorView: View {
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - Pixel-Exact Document Stage (0.00px Overlay Alignment + Smooth Zoom)
 
     private func pageThumbnailRail(doc: PDFDocument, file: WorkspaceFile) -> some View {
         ScrollView {
@@ -202,182 +227,216 @@ struct PDFEditorView: View {
             }
             .padding(10)
         }
-        .frame(width: 92)
+        .frame(width: 90)
         .background(OmniTheme.cardSurface)
     }
 
     private func documentCanvasStage(doc: PDFDocument) -> some View {
-        VStack(spacing: 10) {
-            // Subtle Acrobat Helper Banner when in Edit Text mode
-            if activeTool == .editText {
-                HStack(spacing: 8) {
-                    if isExtractingText {
-                        ProgressView().scaleEffect(0.8)
-                        Text("Detecting editable text blocks on page \(currentPageIndex + 1)...")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Image(systemName: "textbox")
-                            .foregroundStyle(OmniTheme.blue)
-                            .font(.caption.weight(.bold))
-                        Text(currentBlocks.isEmpty ? "Tap '+ Add Text' to insert text" : "Tap any blue box to edit existing text · Drag to move")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button {
-                        showTextOutlines.toggle()
-                    } label: {
-                        Image(systemName: showTextOutlines ? "eye.fill" : "eye.slash")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-            }
-
-            // Interactive PDF Sheet + Overlays
+        VStack(spacing: 0) {
+            // Crisp Zoom + Page Canvas
             GeometryReader { outerGeo in
-                let maxW = max(outerGeo.size.width - 24, 120)
-                let maxH = max(outerGeo.size.height - 16, 160)
-                let fittedW = min(maxW, maxH * currentPageAspectRatio)
-                let fittedH = fittedW / currentPageAspectRatio
+                let baseMaxW = max(outerGeo.size.width - 28, 180)
+                let baseMaxH = max(outerGeo.size.height - 20, 220)
+                let baseW = min(baseMaxW, baseMaxH * currentAspectRatio)
+                let baseH = baseW / currentAspectRatio
+                let pageW = baseW * zoomScale
+                let pageH = baseH * zoomScale
 
-                ZStack {
-                    SinglePDFPageRepresentable(document: doc, pageIndex: currentPageIndex)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-
-                    // Acrobat-Style Live Edited Text & Dashed Selection Boxes
-                    acrobatTextOverlayLayer(canvasSize: CGSize(width: fittedW, height: fittedH), doc: doc)
-
-                    // Live Apple PencilKit Drawing Layer
-                    PencilCanvasRepresentable(
-                        canvasView: $canvasView,
-                        inkColor: activeTool == .redact ? .black : .systemBlue,
-                        inkWidth: activeTool == .redact ? 18 : 3,
-                        showToolPicker: activeTool == .pencil
-                    )
-                    .allowsHitTesting(activeTool == .pencil)
-
-                    // Redactions & Signature previews
-                    ZStack(alignment: .topLeading) {
-                        ForEach(redactionsByPage[currentPageIndex] ?? []) { red in
-                            Rectangle()
-                                .fill(Color.black)
-                                .frame(
-                                    width: red.normalizedRect.width * fittedW,
-                                    height: red.normalizedRect.height * fittedH
-                                )
-                                .offset(
-                                    x: red.normalizedRect.minX * fittedW,
-                                    y: red.normalizedRect.minY * fittedH
-                                )
-                        }
-
-                        if let sig = signatureImage, signaturePageIndex == currentPageIndex {
-                            Image(uiImage: sig)
+                ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                    ZStack {
+                        // Crisp pixel-exact cropBox PDF bitmap (eliminates PDFView internal margin misalignment!)
+                        if let img = renderedPageImage {
+                            Image(uiImage: img)
                                 .resizable()
-                                .scaledToFit()
-                                .frame(width: fittedW * 0.34, height: fittedH * 0.12)
-                                .offset(x: fittedW * 0.55, y: fittedH * 0.78)
+                                .interpolation(.high)
+                                .frame(width: pageW, height: pageH)
+                        } else {
+                            Rectangle()
+                                .fill(Color.white)
+                                .frame(width: pageW, height: pageH)
+                                .overlay(ProgressView())
                         }
+
+                        // Pixel-aligned Acrobat Direct Text Layer
+                        acrobatTextOverlayLayer(canvasSize: CGSize(width: pageW, height: pageH))
+
+                        // Apple PencilKit Drawing Layer
+                        PencilCanvasRepresentable(
+                            canvasView: $canvasView,
+                            inkColor: activeTool == .redact ? .black : .systemBlue,
+                            inkWidth: activeTool == .redact ? 18 : 3,
+                            showToolPicker: activeTool == .pencil
+                        )
+                        .frame(width: pageW, height: pageH)
+                        .allowsHitTesting(activeTool == .pencil)
+
+                        // Redactions & Signature previews
+                        ZStack(alignment: .topLeading) {
+                            ForEach(redactionsByPage[currentPageIndex] ?? []) { red in
+                                Rectangle()
+                                    .fill(Color.black)
+                                    .frame(width: red.normalizedRect.width * pageW, height: red.normalizedRect.height * pageH)
+                                    .offset(x: red.normalizedRect.minX * pageW, y: red.normalizedRect.minY * pageH)
+                            }
+                            if let sig = signatureImage, signaturePageIndex == currentPageIndex {
+                                Image(uiImage: sig)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: pageW * 0.34, height: pageH * 0.12)
+                                    .offset(x: pageW * 0.55, y: pageH * 0.78)
+                            }
+                        }
+                        .frame(width: pageW, height: pageH, alignment: .topLeading)
+                        .allowsHitTesting(false)
                     }
-                    .frame(width: fittedW, height: fittedH, alignment: .topLeading)
-                    .allowsHitTesting(false)
+                    .frame(width: pageW, height: pageH)
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                    .frame(
+                        minWidth: outerGeo.size.width,
+                        minHeight: outerGeo.size.height
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        // Tap empty page margin to cleanly deselect active text block
+                        selectedBlockID = nil
+                        showCompactStyleDrawer = false
+                    }
                 }
-                .frame(width: fittedW, height: fittedH)
-                .position(x: outerGeo.size.width / 2, y: outerGeo.size.height / 2)
             }
 
-            // Bottom Page Switcher Bar
-            HStack(spacing: 16) {
-                Button {
-                    switchPage(to: max(currentPageIndex - 1, 0))
-                } label: {
-                    Image(systemName: "chevron.left")
-                }
-                .disabled(currentPageIndex == 0)
+            // Sleek Bottom Status / Page / Zoom Bar
+            HStack(spacing: 12) {
+                // Page Switcher
+                HStack(spacing: 10) {
+                    Button {
+                        switchPage(to: max(currentPageIndex - 1, 0))
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.caption.weight(.bold))
+                    }
+                    .disabled(currentPageIndex == 0)
 
-                Text("Page \(currentPageIndex + 1) of \(doc.pageCount)")
-                    .font(.caption.weight(.semibold))
-                    .monospacedDigit()
+                    Text("\(currentPageIndex + 1) / \(doc.pageCount)")
+                        .font(.caption.weight(.semibold).monospacedDigit())
 
-                Button {
-                    switchPage(to: min(currentPageIndex + 1, doc.pageCount - 1))
-                } label: {
-                    Image(systemName: "chevron.right")
+                    Button {
+                        switchPage(to: min(currentPageIndex + 1, doc.pageCount - 1))
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                    }
+                    .disabled(currentPageIndex >= doc.pageCount - 1)
                 }
-                .disabled(currentPageIndex >= doc.pageCount - 1)
+
+                Divider().frame(height: 14)
+
+                // Zoom Controls
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) { zoomScale = max(1.0, zoomScale - 0.25) }
+                    } label: {
+                        Image(systemName: "minus.magnifyingglass").font(.caption)
+                    }
+                    .disabled(zoomScale <= 1.0)
+
+                    Text("\(Int(zoomScale * 100))%")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .frame(width: 36)
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) { zoomScale = min(2.5, zoomScale + 0.25) }
+                    } label: {
+                        Image(systemName: "plus.magnifyingglass").font(.caption)
+                    }
+                    .disabled(zoomScale >= 2.5)
+                }
+
+                if activeTool == .editText {
+                    Divider().frame(height: 14)
+                    if isExtractingText {
+                        ProgressView().scaleEffect(0.7)
+                    } else {
+                        Button {
+                            showTextOutlines.toggle()
+                        } label: {
+                            Image(systemName: showTextOutlines ? "square.dashed" : "eye.slash")
+                                .font(.caption)
+                                .foregroundStyle(showTextOutlines ? OmniTheme.blue : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 14)
             .padding(.vertical, 7)
             .background(OmniTheme.cardSurface, in: Capsule())
             .overlay(Capsule().stroke(OmniTheme.subtleBorder, lineWidth: 1))
-            .padding(.bottom, 10)
+            .padding(.vertical, 8)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Renders Acrobat-style live masked replacements + tappable/draggable dashed text bounding boxes directly over the PDF page.
-    private func acrobatTextOverlayLayer(canvasSize: CGSize, doc: PDFDocument) -> some View {
-        let pageMediaWidth = doc.page(at: currentPageIndex)?.bounds(for: .mediaBox).width ?? 595.2
-        let scaleFactor = canvasSize.width / max(pageMediaWidth, 1)
+    /// Clean, razor-sharp, pixel-aligned overlay: subtle hairlines when idle, crisp Acrobat frame when tapped.
+    private func acrobatTextOverlayLayer(canvasSize: CGSize) -> some View {
+        let scaleFactor = canvasSize.width / max(currentPageCropSize.width, 1)
 
         return ZStack(alignment: .topLeading) {
-            // Pass 1: Mask original rects for edited/moved/deleted text blocks so live preview matches final PDF 1:1
+            // Pass 1: Mask out original PDF text seamlessly for modified/moved/deleted blocks
             ForEach(currentBlocks) { block in
                 if block.hasChanges && !block.isNewBlock {
-                    let origW = block.originalNormalizedRect.width * canvasSize.width + 4
-                    let origH = block.originalNormalizedRect.height * canvasSize.height + 4
+                    let origW = block.originalNormalizedRect.width * canvasSize.width + 3
+                    let origH = block.originalNormalizedRect.height * canvasSize.height + 2.5
                     Rectangle()
                         .fill(block.backgroundColor.swiftUIColor)
                         .frame(width: origW, height: origH)
                         .offset(
-                            x: block.originalNormalizedRect.minX * canvasSize.width - 2,
-                            y: block.originalNormalizedRect.minY * canvasSize.height - 2
+                            x: block.originalNormalizedRect.minX * canvasSize.width - 1.5,
+                            y: block.originalNormalizedRect.minY * canvasSize.height - 1.25
                         )
                 }
             }
 
-            // Pass 2: Interactive text blocks (live preview text + Acrobat dashed border + drag gesture)
+            // Pass 2: Crisp edited text preview + neat subtle outlines
             ForEach(currentBlocks) { block in
                 if !block.isDeleted {
                     let isSelected = (selectedBlockID == block.id && activeTool == .editText)
-                    let boxW = max(block.currentNormalizedRect.width * canvasSize.width, 32)
-                    let boxH = max(block.currentNormalizedRect.height * canvasSize.height, 16)
+                    let boxW = max(block.currentNormalizedRect.width * canvasSize.width, 28)
+                    let boxH = max(block.currentNormalizedRect.height * canvasSize.height, 14)
                     let posX = block.currentNormalizedRect.minX * canvasSize.width
                     let posY = block.currentNormalizedRect.minY * canvasSize.height
 
                     ZStack(alignment: .topLeading) {
                         if block.hasChanges {
                             Text(block.text)
-                                .font(Font(block.fontFamily.uiFont(
-                                    size: max(block.fontSize * scaleFactor, 7),
-                                    isBold: block.isBold,
-                                    isItalic: block.isItalic
-                                ) as CTFont))
+                                .font(Font(block.resolvedUIFont(scale: scaleFactor) as CTFont))
                                 .underline(block.isUnderlined)
                                 .foregroundStyle(block.textColor.swiftUIColor)
+                                .lineSpacing(0)
                                 .multilineTextAlignment(block.alignment.swiftUIAlignment)
-                                .frame(minWidth: boxW, alignment: block.alignment == .center ? .center : (block.alignment == .right ? .trailing : .leading))
+                                .frame(
+                                    minWidth: boxW,
+                                    alignment: block.alignment == .center ? .center : (block.alignment == .right ? .trailing : .leading)
+                                )
                                 .fixedSize(horizontal: false, vertical: true)
                         }
 
                         if activeTool == .editText && (showTextOutlines || isSelected) {
-                            RoundedRectangle(cornerRadius: 2)
-                                .strokeBorder(
-                                    isSelected ? OmniTheme.brandRed : OmniTheme.blue.opacity(0.65),
-                                    style: StrokeStyle(lineWidth: isSelected ? 1.8 : 1.0, dash: isSelected ? [] : [3, 2])
-                                )
-                                .background(
-                                    (isSelected ? OmniTheme.brandRed.opacity(0.06) : OmniTheme.blue.opacity(0.03))
-                                )
-                                .frame(minWidth: boxW, minHeight: boxH)
+                            if isSelected {
+                                // Clean Acrobat active selection frame with subtle corner dots
+                                RoundedRectangle(cornerRadius: 2)
+                                    .stroke(OmniTheme.brandRed, lineWidth: 1.5)
+                                    .background(OmniTheme.brandRed.opacity(0.05))
+                                    .frame(minWidth: boxW + 4, minHeight: boxH + 2)
+                                    .offset(x: -2, y: -1)
+                            } else {
+                                // Neat, whisper-thin non-cluttered guide outline
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .stroke(Color.gray.opacity(0.32), lineWidth: 0.6)
+                                    .frame(minWidth: boxW + 2, minHeight: boxH + 1)
+                                    .offset(x: -1, y: -0.5)
+                            }
                         }
                     }
                     .frame(minWidth: boxW, minHeight: boxH, alignment: .topLeading)
@@ -388,7 +447,7 @@ struct PDFEditorView: View {
                         selectedBlockID = block.id
                     }
                     .gesture(
-                        DragGesture(minimumDistance: 4)
+                        DragGesture(minimumDistance: 5)
                             .onChanged { value in
                                 guard activeTool == .editText else { return }
                                 if selectedBlockID != block.id {
@@ -402,8 +461,8 @@ struct PDFEditorView: View {
                                 let dx = value.translation.width / max(canvasSize.width, 1)
                                 let dy = value.translation.height / max(canvasSize.height, 1)
                                 var updated = start
-                                updated.origin.x = min(max(0, start.origin.x + dx), 1.0 - start.width)
-                                updated.origin.y = min(max(0, start.origin.y + dy), 1.0 - start.height)
+                                updated.origin.x = min(max(0, start.origin.x + dx), max(0, 1.0 - start.width))
+                                updated.origin.y = min(max(0, start.origin.y + dy), max(0, 1.0 - start.height))
                                 textBlocksByPage[currentPageIndex]?[idx].currentNormalizedRect = updated
                             }
                             .onEnded { _ in
@@ -417,161 +476,254 @@ struct PDFEditorView: View {
         .allowsHitTesting(activeTool == .editText)
     }
 
-    // MARK: - Adobe Acrobat-Style Text Formatting Inspector
+    // MARK: - Neat iPadOS Right Typography Inspector
 
-    private var acrobatTextInspectorPanel: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let binding = selectedBlockBinding {
-                let block = binding.wrappedValue
-                HStack {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(block.isNewBlock ? "New Text Box" : "Edit PDF Text")
-                            .font(.subheadline.weight(.bold))
-                        Text(block.isFromOCR ? "Detected via Vision OCR" : (block.isNewBlock ? "Vector PDF text" : "Matched original PDF font & background"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if !block.isNewBlock && block.hasChanges {
-                        Button("Reset") {
-                            binding.wrappedValue.resetToOriginal()
+    private var iPadTypographyInspector: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let binding = selectedBlockBinding {
+                    let block = binding.wrappedValue
+
+                    // Header + Reset / Delete
+                    HStack {
+                        Text(block.isNewBlock ? "New Text" : "Edit Text")
+                            .font(.headline.weight(.bold))
+                        Spacer()
+                        if !block.isNewBlock && block.hasChanges {
+                            Button("Reset") { binding.wrappedValue.resetToOriginal() }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(OmniTheme.blue)
                         }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(OmniTheme.blue)
+                        Button {
+                            binding.wrappedValue.isDeleted = true
+                            selectedBlockID = nil
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(OmniTheme.brandRed)
+                                .padding(7)
+                                .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    Button {
-                        binding.wrappedValue.isDeleted = true
-                        selectedBlockID = nil
-                    } label: {
-                        Image(systemName: "trash")
+
+                    // Detected Original PDF Font Identification Badge
+                    if let detected = block.detectedPDFOriginalFontName, !block.isNewBlock {
+                        HStack(spacing: 8) {
+                            Image(systemName: block.fontMatchQuality == .exact ? "checkmark.seal.fill" : "sparkles")
+                                .font(.caption)
+                                .foregroundStyle(block.fontMatchQuality == .exact ? OmniTheme.green : OmniTheme.blue)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("PDF Font: \(detected)")
+                                    .font(.caption2.weight(.bold))
+                                    .lineLimit(1)
+                                Text(block.fontMatchQuality.rawValue)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(9)
+                        .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+
+                    // Inline Text Editor
+                    TextEditor(text: binding.text)
+                        .font(.subheadline)
+                        .frame(height: 110)
+                        .padding(8)
+                        .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(OmniTheme.subtleBorder, lineWidth: 1))
+
+                    // Font Picker Button (25 Fonts!) + Size Stepper
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Font & Size")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(OmniTheme.brandRed)
-                            .padding(6)
-                            .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    .buttonStyle(.plain)
-                }
+                            .foregroundStyle(.secondary)
 
-                // Inline Text Editor (Live-synced onto PDF page)
-                TextEditor(text: binding.text)
-                    .font(.subheadline)
-                    .frame(height: sizeClass == .regular ? 110 : 62)
-                    .padding(6)
-                    .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(OmniTheme.subtleBorder, lineWidth: 1))
-
-                // Font Family + Font Size
-                HStack(spacing: 8) {
-                    Picker("Font", selection: Binding(
-                        get: { binding.wrappedValue.fontFamily },
-                        set: { binding.wrappedValue.fontFamily = $0; binding.wrappedValue.styleWasEdited = true }
-                    )) {
-                        ForEach(PDFFontFamily.allCases) { f in
-                            Text(f.displayName).tag(f)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    HStack(spacing: 4) {
                         Button {
-                            binding.wrappedValue.fontSize = max(8, binding.wrappedValue.fontSize - 1)
-                            binding.wrappedValue.styleWasEdited = true
+                            activeSheet = .fontPicker
                         } label: {
-                            Image(systemName: "minus")
-                                .font(.caption.weight(.bold))
-                                .frame(width: 26, height: 26)
-                                .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 6))
+                            HStack {
+                                Text(block.fontFamily.displayName)
+                                    .font(Font(block.fontFamily.uiFont(size: 14, isBold: block.isBold, isItalic: block.isItalic) as CTFont))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("25 fonts")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(OmniTheme.subtleBorder, lineWidth: 1))
                         }
                         .buttonStyle(.plain)
 
-                        Text("\(Int(block.fontSize))pt")
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .frame(width: 36)
-
-                        Button {
-                            binding.wrappedValue.fontSize = min(48, binding.wrappedValue.fontSize + 1)
-                            binding.wrappedValue.styleWasEdited = true
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.caption.weight(.bold))
-                                .frame(width: 26, height: 26)
-                                .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                // Bold / Italic / Underline / Alignment / Color Swatches
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        styleToggleButton(label: "B", active: block.isBold, bold: true) {
-                            binding.wrappedValue.isBold.toggle()
-                            binding.wrappedValue.styleWasEdited = true
-                        }
-                        styleToggleButton(label: "I", active: block.isItalic, italic: true) {
-                            binding.wrappedValue.isItalic.toggle()
-                            binding.wrappedValue.styleWasEdited = true
-                        }
-                        styleToggleButton(label: "U", active: block.isUnderlined, underline: true) {
-                            binding.wrappedValue.isUnderlined.toggle()
-                            binding.wrappedValue.styleWasEdited = true
-                        }
-
-                        Divider().frame(height: 20)
-
-                        ForEach(PDFTextAlignmentOption.allCases) { align in
-                            Button {
-                                binding.wrappedValue.alignment = align
-                                binding.wrappedValue.styleWasEdited = true
-                            } label: {
-                                Image(systemName: align.symbolName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(block.alignment == align ? .white : .primary)
-                                    .frame(width: 28, height: 28)
-                                    .background(block.alignment == align ? OmniTheme.brandRed : OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 7))
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        Divider().frame(height: 20)
-
-                        ForEach(RGBAColor.presets, id: \.name) { swatch in
-                            Button {
-                                binding.wrappedValue.textColor = swatch.value
-                                binding.wrappedValue.styleWasEdited = true
-                            } label: {
-                                Circle()
-                                    .fill(swatch.value.swiftUIColor)
-                                    .frame(width: 22, height: 22)
-                                    .overlay(
-                                        Circle()
-                                            .stroke(block.textColor == swatch.value ? OmniTheme.brandRed : Color.gray.opacity(0.35), lineWidth: block.textColor == swatch.value ? 2.5 : 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
+                        HStack(spacing: 8) {
+                            fontSizeStepper(binding: binding)
+                            Spacer()
+                            styleRow(binding: binding)
                         }
                     }
-                }
 
-                if sizeClass == .regular {
+                    // Alignment & Color Swatches
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Alignment & Color")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        alignmentRow(binding: binding)
+                        colorSwatchRow(binding: binding)
+                    }
+
                     Divider()
+
                     Button {
                         insertNewTextBlock()
                     } label: {
-                        Label("Add New Text Block", systemImage: "plus.circle.fill")
+                        Label("Add New Text Box", systemImage: "plus.circle.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(OmniTheme.brandRed)
                     }
                     .buttonStyle(.plain)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Edit PDF Text")
+                            .font(.headline.weight(.bold))
+                        Text(modifiedBlockCount > 0
+                             ? "\(modifiedBlockCount) edit(s) ready to save. Tap any text on the page to keep editing."
+                             : "Tap any text on the PDF to edit it with its automatically matched font, or drag to reposition.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Button {
+                            insertNewTextBlock()
+                        } label: {
+                            Label("Add New Text Box", systemImage: "plus")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(OmniTheme.brandRed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(OmniTheme.cardSurface)
+    }
+
+    // MARK: - Compact, Uncluttered iPhone Edit Dock (Keeps PDF Canvas Spacious!)
+
+    private var iPhoneCompactEditDock: some View {
+        VStack(spacing: 10) {
+            if let binding = selectedBlockBinding {
+                let block = binding.wrappedValue
+
+                // Row 1: Inline Text Input + Style Drawer Toggle + Delete
+                HStack(spacing: 8) {
+                    TextField("Edit text...", text: binding.text, axis: .vertical)
+                        .lineLimit(1...3)
+                        .font(.subheadline)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(OmniTheme.subtleBorder, lineWidth: 1))
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showCompactStyleDrawer.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "textformat")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(showCompactStyleDrawer ? .white : .primary)
+                            .frame(width: 36, height: 36)
+                            .background(showCompactStyleDrawer ? OmniTheme.brandRed : OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        binding.wrappedValue.isDeleted = true
+                        selectedBlockID = nil
+                        showCompactStyleDrawer = false
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(OmniTheme.brandRed)
+                            .frame(width: 36, height: 36)
+                            .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 9))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Row 2: Quick Font Badge Button + Size Stepper + Reset
+                HStack(spacing: 8) {
+                    Button {
+                        activeSheet = .fontPicker
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: block.fontMatchQuality == .exact ? "checkmark.seal.fill" : "textformat.abc")
+                                .font(.caption2)
+                                .foregroundStyle(block.fontMatchQuality == .exact ? OmniTheme.green : OmniTheme.brandRed)
+                            Text(block.fontFamily.displayName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(OmniTheme.subtleBorder, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    fontSizeStepper(binding: binding)
+
                     Spacer()
+
+                    if !block.isNewBlock && block.hasChanges {
+                        Button("Reset") { binding.wrappedValue.resetToOriginal() }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(OmniTheme.blue)
+                    }
+                }
+
+                // Expandable Formatting Drawer (B/I/U, Align, Colors, Detected Font Info)
+                if showCompactStyleDrawer {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let orig = block.detectedPDFOriginalFontName, !block.isNewBlock {
+                            Text("Detected PDF font: \(orig) (\(block.fontMatchQuality.rawValue))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            styleRow(binding: binding)
+                            Spacer()
+                            alignmentRow(binding: binding)
+                        }
+                        colorSwatchRow(binding: binding)
+                    }
+                    .padding(.top, 2)
                 }
             } else {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Acrobat Edit Text")
-                            .font(.subheadline.weight(.bold))
-                        Text(modifiedBlockCount > 0 ? "\(modifiedBlockCount) text edit(s) pending save" : "Tap any blue text box on the PDF to edit, re-style, move, or delete.")
-                            .font(.caption)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Tap text on PDF to edit")
+                            .font(.caption.weight(.bold))
+                        Text(modifiedBlockCount > 0 ? "\(modifiedBlockCount) edit(s) pending · Auto font match on" : "Auto-detects PDF font & background color")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -587,13 +739,115 @@ struct PDFEditorView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                if sizeClass == .regular {
-                    Spacer()
-                }
             }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(OmniTheme.cardSurface)
+    }
+
+    // MARK: - Reusable Typography Controls
+
+    private func fontSizeStepper(binding: Binding<EditablePDFTextBlock>) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                binding.wrappedValue.fontSize = max(7, binding.wrappedValue.fontSize - 1)
+                binding.wrappedValue.styleWasEdited = true
+            } label: {
+                Image(systemName: "minus")
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 26, height: 26)
+                    .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+
+            Text("\(Int(binding.wrappedValue.fontSize))pt")
+                .font(.caption.weight(.bold).monospacedDigit())
+                .frame(width: 34)
+
+            Button {
+                binding.wrappedValue.fontSize = min(56, binding.wrappedValue.fontSize + 1)
+                binding.wrappedValue.styleWasEdited = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption2.weight(.bold))
+                    .frame(width: 26, height: 26)
+                    .background(OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func styleRow(binding: Binding<EditablePDFTextBlock>) -> some View {
+        let block = binding.wrappedValue
+        return HStack(spacing: 5) {
+            styleToggleButton(label: "B", active: block.isBold, bold: true) {
+                binding.wrappedValue.isBold.toggle()
+                binding.wrappedValue.exactPostScriptFontName = nil
+                binding.wrappedValue.styleWasEdited = true
+            }
+            styleToggleButton(label: "I", active: block.isItalic, italic: true) {
+                binding.wrappedValue.isItalic.toggle()
+                binding.wrappedValue.exactPostScriptFontName = nil
+                binding.wrappedValue.styleWasEdited = true
+            }
+            styleToggleButton(label: "U", active: block.isUnderlined, underline: true) {
+                binding.wrappedValue.isUnderlined.toggle()
+                binding.wrappedValue.styleWasEdited = true
+            }
+        }
+    }
+
+    private func alignmentRow(binding: Binding<EditablePDFTextBlock>) -> some View {
+        HStack(spacing: 5) {
+            ForEach(PDFTextAlignmentOption.allCases) { align in
+                let isSelected = (binding.wrappedValue.alignment == align)
+                Button {
+                    binding.wrappedValue.alignment = align
+                    binding.wrappedValue.styleWasEdited = true
+                } label: {
+                    Image(systemName: align.symbolName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSelected ? .white : .primary)
+                        .frame(width: 28, height: 28)
+                        .background(isSelected ? OmniTheme.brandRed : OmniTheme.canvasBackground, in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func colorSwatchRow(binding: Binding<EditablePDFTextBlock>) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 7) {
+                ForEach(RGBAColor.presets, id: \.name) { swatch in
+                    let isSelected = (binding.wrappedValue.textColor == swatch.value)
+                    Button {
+                        binding.wrappedValue.textColor = swatch.value
+                        binding.wrappedValue.styleWasEdited = true
+                    } label: {
+                        Circle()
+                            .fill(swatch.value.swiftUIColor)
+                            .frame(width: 23, height: 23)
+                            .overlay(
+                                Circle()
+                                    .stroke(isSelected ? OmniTheme.brandRed : Color.gray.opacity(0.4), lineWidth: isSelected ? 2.5 : 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                ColorPicker("", selection: Binding(
+                    get: { binding.wrappedValue.textColor.swiftUIColor },
+                    set: { newColor in
+                        binding.wrappedValue.textColor = RGBAColor(uiColor: UIColor(newColor))
+                        binding.wrappedValue.styleWasEdited = true
+                    }
+                ), supportsOpacity: false)
+                .labelsHidden()
+                .frame(width: 28, height: 28)
+            }
+        }
     }
 
     private func styleToggleButton(
@@ -616,6 +870,8 @@ struct PDFEditorView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Empty State, Toolbar & Utility Sheets
+
     private var emptySelectionView: some View {
         VStack(spacing: 16) {
             Spacer()
@@ -625,7 +881,7 @@ struct PDFEditorView: View {
             Text("Edit PDF text like Adobe Acrobat")
                 .font(.headline.weight(.bold))
                 .multilineTextAlignment(.center)
-            Text("Tap existing PDF text to edit, change font/size/color, move, or delete — plus Apple Pencil, signatures, redaction, and OCR.")
+            Text("Automatically identifies original PDF fonts, offers 25 built-in fonts, matches backgrounds seamlessly, plus Apple Pencil, Sign, Redact & OCR.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -733,38 +989,48 @@ struct PDFEditorView: View {
         }
     }
 
-    // MARK: - Actions & Page Lifecycle
+    // MARK: - Lifecycle & Actions
 
     private func loadPDF(file: WorkspaceFile) {
         selectedFile = file
         let doc = PDFDocument(url: file.url)
         pdfDocument = doc
         currentPageIndex = 0
+        zoomScale = 1.0
         drawingsByPage = [:]
         textBlocksByPage = [:]
         redactionsByPage = [:]
         selectedBlockID = nil
+        showCompactStyleDrawer = false
         canvasView.drawing = PKDrawing()
-        updateAspectRatio(doc: doc, pageIndex: 0)
-        if activeTool == .editText {
-            extractBlocksForCurrentPageIfNeeded()
-        }
-    }
-
-    private func updateAspectRatio(doc: PDFDocument?, pageIndex: Int) {
-        if let rect = doc?.page(at: pageIndex)?.bounds(for: .mediaBox), rect.width > 0, rect.height > 0 {
-            currentPageAspectRatio = rect.width / rect.height
-        } else {
-            currentPageAspectRatio = 595.2 / 841.8
-        }
+        prepareCurrentPage(doc: doc, pageIndex: 0)
     }
 
     private func switchPage(to newIndex: Int) {
         drawingsByPage[currentPageIndex] = canvasView.drawing
         currentPageIndex = newIndex
         selectedBlockID = nil
+        showCompactStyleDrawer = false
         canvasView.drawing = drawingsByPage[newIndex] ?? PKDrawing()
-        updateAspectRatio(doc: pdfDocument, pageIndex: newIndex)
+        prepareCurrentPage(doc: pdfDocument, pageIndex: newIndex)
+    }
+
+    private func prepareCurrentPage(doc: PDFDocument?, pageIndex: Int) {
+        guard let doc else { return }
+        if let crop = doc.page(at: pageIndex)?.bounds(for: .cropBox), crop.width > 0, crop.height > 0 {
+            currentPageCropSize = crop.size
+        } else {
+            currentPageCropSize = CGSize(width: 595.2, height: 841.8)
+        }
+
+        renderedPageImage = nil
+        Task {
+            let img = await PDFTextExtractorEngine.shared.renderCrispPageImage(document: doc, pageIndex: pageIndex, scale: 2.5)
+            if currentPageIndex == pageIndex {
+                renderedPageImage = img
+            }
+        }
+
         if activeTool == .editText {
             extractBlocksForCurrentPageIfNeeded()
         }
@@ -780,20 +1046,27 @@ struct PDFEditorView: View {
             if textBlocksByPage[targetPage] == nil {
                 textBlocksByPage[targetPage] = blocks
             }
-            isExtractingText = false
+            if currentPageIndex == targetPage {
+                isExtractingText = false
+            }
         }
     }
 
     private func insertNewTextBlock() {
         let count = textBlocksByPage[currentPageIndex]?.filter(\.isNewBlock).count ?? 0
         let newRect = CGRect(x: 0.14, y: min(0.18 + Double(count) * 0.08, 0.80), width: 0.55, height: 0.05)
+        let defaultFont = currentBlocks.first?.fontFamily ?? .helveticaNeue
+        let defaultSize = currentBlocks.first?.fontSize ?? 14
         let block = EditablePDFTextBlock(
             pageIndex: currentPageIndex,
             originalNormalizedRect: newRect,
             originalText: "",
             text: "New Text",
-            fontFamily: .sans,
-            fontSize: 15,
+            fontFamily: defaultFont,
+            exactPostScriptFontName: nil,
+            detectedPDFOriginalFontName: nil,
+            fontMatchQuality: .manual,
+            fontSize: defaultSize,
             isBold: false,
             isItalic: false,
             isUnderlined: false,
@@ -913,29 +1186,6 @@ struct PDFEditorView: View {
             } catch {
                 errorMessage = error.localizedDescription
             }
-        }
-    }
-}
-
-private struct SinglePDFPageRepresentable: UIViewRepresentable {
-    let document: PDFDocument
-    let pageIndex: Int
-
-    func makeUIView(context: Context) -> PDFView {
-        let view = PDFView()
-        view.autoScales = true
-        view.displayMode = .singlePage
-        view.backgroundColor = .white
-        view.isUserInteractionEnabled = false
-        return view
-    }
-
-    func updateUIView(_ uiView: PDFView, context: Context) {
-        if uiView.document !== document {
-            uiView.document = document
-        }
-        if let page = document.page(at: pageIndex), uiView.currentPage !== page {
-            uiView.go(to: page)
         }
     }
 }
