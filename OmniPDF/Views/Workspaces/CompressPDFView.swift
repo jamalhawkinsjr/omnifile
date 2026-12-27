@@ -31,14 +31,15 @@ struct CompressPDFView: View {
         .background(OmniTheme.canvasBackground)
         .navigationTitle("Compress PDF")
         .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.pdf],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result,
-               let imported = appState.importToSandbox(urls: urls).first {
-                selectedFile = imported
+        .sheet(isPresented: $showFileImporter) {
+            DocumentPickerSheet(contentTypes: .omniPDFCompatible, allowsMultipleSelection: false) { urls in
+                if let imported = appState.importToSandbox(urls: urls).first {
+                    if imported.format == .pdf {
+                        selectedFile = imported
+                    } else {
+                        errorMessage = "Please select a valid PDF file."
+                    }
+                }
             }
         }
         .alert("Compression Error", isPresented: .constant(errorMessage != nil)) {

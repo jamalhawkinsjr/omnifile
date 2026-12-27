@@ -17,12 +17,19 @@ struct PDFEditorView: View {
         case ocr = "OCR"
     }
 
+    enum ActiveSheet: Identifiable {
+        case filePicker
+        case signature
+        case watermark
+        case ocrResult
+        var id: Int { hashValue }
+    }
+
     @State private var activeTool: ActiveTool
     @State private var selectedFile: WorkspaceFile?
     @State private var pdfDocument: PDFDocument?
     @State private var currentPageIndex: Int = 0
     @State private var currentPageAspectRatio: CGFloat = 595.2 / 841.8
-    @State private var showFileImporter = false
 
     // Acrobat-style direct text editing state (per page)
     @State private var textBlocksByPage: [Int: [EditablePDFTextBlock]] = [:]
@@ -39,8 +46,7 @@ struct PDFEditorView: View {
     @State private var signaturePageIndex: Int?
 
     // Tool Sheets & Inputs
-    @State private var showSignatureSheet = false
-    @State private var showWatermarkSheet = false
+    @State private var activeSheet: ActiveSheet?
     @State private var watermarkText = "CONFIDENTIAL"
     @State private var ocrExtractedText: String?
     @State private var isProcessing = false
@@ -119,27 +125,42 @@ struct PDFEditorView: View {
         .background(OmniTheme.canvasBackground)
         .navigationTitle("Edit & Sign PDF")
         .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.pdf],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result,
-               let imported = appState.importToSandbox(urls: urls).first {
-                loadPDF(file: imported)
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .filePicker:
+                DocumentPickerSheet(contentTypes: .omniPDFCompatible, allowsMultipleSelection: false) { urls in
+                    guard let imported = appState.importToSandbox(urls: urls).first else { return }
+                    if imported.format == .pdf {
+                        loadPDF(file: imported)
+                    } else if imported.format.category == .image {
+                        // Auto-wrap picked image into a 1-page PDF so it can be edited/signed/OCR'd immediately
+                        let outURL = appState.uniqueDestinationURL(for: imported.url.deletingPathExtension().lastPathComponent + ".pdf")
+                        if let pdfURL = try? ImageConverterEngine.shared.convertImage(
+                            sourceURL: imported.url,
+                            to: .pdf,
+                            quality: .high,
+                            stripMetadata: false,
+                            outputURL: outURL
+                        ) {
+                            appState.refreshRecentFiles()
+                            loadPDF(file: WorkspaceFile(url: pdfURL))
+                        } else {
+                            errorMessage = "Unable to open the selected image as PDF."
+                        }
+                    } else {
+                        errorMessage = "Please select a PDF file (or an image to edit as PDF)."
+                    }
+                }
+            case .signature:
+                SignaturePadSheet { img in
+                    signatureImage = img
+                    signaturePageIndex = currentPageIndex
+                }
+            case .watermark:
+                watermarkSheet
+            case .ocrResult:
+                ocrResultSheet
             }
-        }
-        .sheet(isPresented: $showSignatureSheet) {
-            SignaturePadSheet { img in
-                signatureImage = img
-                signaturePageIndex = currentPageIndex
-            }
-        }
-        .sheet(isPresented: $showWatermarkSheet) {
-            watermarkSheet
-        }
-        .sheet(isPresented: .constant(ocrExtractedText != nil)) {
-            ocrResultSheet
         }
         .alert("Editor Error", isPresented: .constant(errorMessage != nil)) {
             Button("OK") { errorMessage = nil }
@@ -610,7 +631,7 @@ struct PDFEditorView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 440)
             Button("Select PDF File") {
-                showFileImporter = true
+                activeSheet = .filePicker
             }
             .buttonStyle(PrimaryRedButtonStyle())
             .frame(maxWidth: 240)
@@ -673,7 +694,7 @@ struct PDFEditorView: View {
                 }
                 Section {
                     Button("Apply Watermark to All Pages") {
-                        showWatermarkSheet = false
+                        activeSheet = nil
                         applyWatermark()
                     }
                     .foregroundStyle(OmniTheme.brandRed)
@@ -683,7 +704,7 @@ struct PDFEditorView: View {
             .navigationTitle("Add Watermark")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { showWatermarkSheet = false }
+                    Button("Cancel") { activeSheet = nil }
                 }
             }
         }
@@ -706,7 +727,7 @@ struct PDFEditorView: View {
                     }
                 }
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { ocrExtractedText = nil }
+                    Button("Close") { activeSheet = nil }
                 }
             }
         }
@@ -791,7 +812,7 @@ struct PDFEditorView: View {
         case .editText:
             extractBlocksForCurrentPageIfNeeded()
         case .sign:
-            showSignatureSheet = true
+            activeSheet = .signature
         case .redact:
             let count = redactionsByPage[currentPageIndex]?.count ?? 0
             let box = PDFRedactionOverlay(
@@ -799,7 +820,7 @@ struct PDFEditorView: View {
             )
             redactionsByPage[currentPageIndex, default: []].append(box)
         case .watermark:
-            showWatermarkSheet = true
+            activeSheet = .watermark
         case .ocr:
             runOCR()
         default:
@@ -887,6 +908,7 @@ struct PDFEditorView: View {
                     )
                 } else {
                     ocrExtractedText = res.extractedText
+                    activeSheet = .ocrResult
                 }
             } catch {
                 errorMessage = error.localizedDescription

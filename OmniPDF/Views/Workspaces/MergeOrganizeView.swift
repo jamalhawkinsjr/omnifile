@@ -50,12 +50,8 @@ struct MergeOrganizeView: View {
                 .frame(maxWidth: 340)
             }
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.pdf, .image, .plainText, .rtf, .html],
-            allowsMultipleSelection: true
-        ) { result in
-            if case .success(let urls) = result {
+        .sheet(isPresented: $showFileImporter) {
+            DocumentPickerSheet(contentTypes: .omniAllFiles, allowsMultipleSelection: true) { urls in
                 let imported = appState.importToSandbox(urls: urls)
                 let newItems = PDFEngine.shared.expandToPageItems(from: imported.map(\.url))
                 pages.append(contentsOf: newItems)

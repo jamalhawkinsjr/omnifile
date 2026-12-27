@@ -105,12 +105,8 @@ struct FilesBrowserView: View {
                 }
             }
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            if case .success(let urls) = result {
+        .sheet(isPresented: $showFileImporter) {
+            DocumentPickerSheet(contentTypes: .omniAllFiles, allowsMultipleSelection: true) { urls in
                 _ = appState.importToSandbox(urls: urls)
             }
         }

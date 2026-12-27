@@ -8,13 +8,18 @@ struct UniversalConverterView: View {
     let initialCategory: FileFormatCategory?
     let presetTarget: FileFormat?
 
+    enum ActiveSheet: Identifiable {
+        case filePicker
+        case cloudSettings
+        var id: Int { hashValue }
+    }
+
     @State private var queue: [ConversionTaskItem] = []
     @State private var quality: OutputQualityPreset = .high
     @State private var stripMetadata = true
     @State private var preferOnDevice = true
     @State private var bundleAsZip = false
-    @State private var showFileImporter = false
-    @State private var showCloudSettings = false
+    @State private var activeSheet: ActiveSheet?
     @State private var isConverting = false
     @State private var errorMessage: String?
 
@@ -40,29 +45,27 @@ struct UniversalConverterView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    showCloudSettings = true
+                    activeSheet = .cloudSettings
                 } label: {
                     Image(systemName: "server.rack")
                 }
             }
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            if case .success(let urls) = result {
-                let imported = appState.importToSandbox(urls: urls)
-                for file in imported {
-                    let target = (presetTarget != nil && file.format.supportedTargets.contains(presetTarget!))
-                        ? presetTarget
-                        : file.format.supportedTargets.first
-                    queue.append(ConversionTaskItem(sourceFile: file, targetFormat: target))
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .filePicker:
+                DocumentPickerSheet(contentTypes: .omniAllFiles, allowsMultipleSelection: true) { urls in
+                    let imported = appState.importToSandbox(urls: urls)
+                    for file in imported {
+                        let target = (presetTarget != nil && file.format.supportedTargets.contains(presetTarget!))
+                            ? presetTarget
+                            : file.format.supportedTargets.first
+                        queue.append(ConversionTaskItem(sourceFile: file, targetFormat: target))
+                    }
                 }
+            case .cloudSettings:
+                cloudWorkerSettingsSheet
             }
-        }
-        .sheet(isPresented: $showCloudSettings) {
-            cloudWorkerSettingsSheet
         }
         .alert("Conversion Error", isPresented: .constant(errorMessage != nil)) {
             Button("OK") { errorMessage = nil }
@@ -96,7 +99,7 @@ struct UniversalConverterView: View {
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 440)
                     Button("Select Files to Convert") {
-                        showFileImporter = true
+                        activeSheet = .filePicker
                     }
                     .buttonStyle(PrimaryRedButtonStyle())
                     .frame(maxWidth: 260)
@@ -117,7 +120,7 @@ struct UniversalConverterView: View {
 
             if !queue.isEmpty {
                 Button {
-                    showFileImporter = true
+                    activeSheet = .filePicker
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 20, weight: .bold))
@@ -249,7 +252,7 @@ struct UniversalConverterView: View {
             .navigationTitle("Hybrid Worker Settings")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { showCloudSettings = false }
+                    Button("Done") { activeSheet = nil }
                 }
             }
         }

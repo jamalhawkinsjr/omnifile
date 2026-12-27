@@ -2,6 +2,15 @@
 
 Semua perubahan penting pada proyek **OmniPDF** dicatat di dokumen ini mengikuti format [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/).
 
+## [1.0.3] - 2026-12-27
+
+### Fixed
+- **Perbaikan Popup File Picker di iOS & iPadOS** ([`DocumentPickerSheet.swift`](OmniPDF/Views/Components/DocumentPickerSheet.swift)):
+  - Mengganti SwiftUI `.fileImporter` (yang memakai `asCopy: false` dan rawan konflik `.sheet` di iOS 17/18 & ESign) dengan native `UIDocumentPickerViewController(forOpeningContentTypes:asCopy:true)`.
+  - Memperluas filter `UTType` (`[.data, .content, .pdf, ...]`) tanpa abstract `.item` agar semua file di *On My iPhone/iPad*, *iCloud Drive*, *Downloads*, *Google Drive*, dan *WhatsApp* selalu aktif (tidak abu-abu) sambil tetap bisa membuka folder.
+  - Menyatukan seluruh `.sheet` bertumpuk pada `PDFEditorView` & `UniversalConverterView` ke dalam satu enum `ActiveSheet`.
+  - Memperkuat `AppState.importToSandbox` dengan `NSFileCoordinator` & fallback byte-copy.
+
 ## [1.0.2] - 2026-12-27
 
 ### Added

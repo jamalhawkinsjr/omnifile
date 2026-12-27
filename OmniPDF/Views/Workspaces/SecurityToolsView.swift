@@ -83,19 +83,18 @@ struct SecurityToolsView: View {
         }
         .navigationTitle(mode.rawValue)
         .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.pdf],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result,
-               let imported = appState.importToSandbox(urls: urls).first {
-                if mode == .vault && vaultUnlocked {
-                    let dest = appState.uniqueDestinationURL(for: imported.name, in: AppState.vaultDirectory)
-                    try? FileManager.default.moveItem(at: imported.url, to: dest)
-                    loadVaultFiles()
-                } else {
-                    selectedFile = imported
+        .sheet(isPresented: $showFileImporter) {
+            DocumentPickerSheet(contentTypes: .omniPDFCompatible, allowsMultipleSelection: false) { urls in
+                if let imported = appState.importToSandbox(urls: urls).first {
+                    if mode == .vault && vaultUnlocked {
+                        let dest = appState.uniqueDestinationURL(for: imported.name, in: AppState.vaultDirectory)
+                        try? FileManager.default.moveItem(at: imported.url, to: dest)
+                        loadVaultFiles()
+                    } else if imported.format == .pdf {
+                        selectedFile = imported
+                    } else {
+                        errorMessage = "Please select a valid PDF file."
+                    }
                 }
             }
         }

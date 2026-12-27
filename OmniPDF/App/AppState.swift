@@ -54,21 +54,39 @@ final class AppState {
 
     func importToSandbox(urls: [URL]) -> [WorkspaceFile] {
         var imported: [WorkspaceFile] = []
+        try? FileManager.default.createDirectory(at: Self.workspaceDirectory, withIntermediateDirectories: true)
+
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
 
-            let dest = uniqueDestinationURL(for: url.lastPathComponent, in: Self.workspaceDirectory)
+            let filename = url.lastPathComponent.isEmpty ? "Imported_\(Int(Date().timeIntervalSince1970))" : url.lastPathComponent
+            let dest = uniqueDestinationURL(for: filename, in: Self.workspaceDirectory)
+
+            if url.standardizedFileURL == dest.standardizedFileURL {
+                imported.append(WorkspaceFile(url: dest))
+                continue
+            }
+
             do {
-                if url.standardizedFileURL == dest.standardizedFileURL {
-                    imported.append(WorkspaceFile(url: dest))
-                } else {
-                    try FileManager.default.copyItem(at: url, to: dest)
-                    imported.append(WorkspaceFile(url: dest))
-                }
+                try FileManager.default.copyItem(at: url, to: dest)
+                imported.append(WorkspaceFile(url: dest))
             } catch {
-                // Fall back to direct URL if already inside sandbox
-                if FileManager.default.fileExists(atPath: url.path) {
+                // Fallback: coordinate & copy raw bytes (handles cloud/provider temp files cleanly)
+                var coordinatedError: NSError?
+                var copiedBytes = false
+                NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinatedError) { readableURL in
+                    if let data = try? Data(contentsOf: readableURL) {
+                        if (try? data.write(to: dest, options: .atomic)) != nil {
+                            copiedBytes = true
+                        }
+                    }
+                }
+                if copiedBytes {
+                    imported.append(WorkspaceFile(url: dest))
+                } else if let data = try? Data(contentsOf: url), (try? data.write(to: dest, options: .atomic)) != nil {
+                    imported.append(WorkspaceFile(url: dest))
+                } else if FileManager.default.fileExists(atPath: url.path) {
                     imported.append(WorkspaceFile(url: url))
                 }
             }
