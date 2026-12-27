@@ -1,0 +1,104 @@
+name: Build iOS & iPadOS IPA (No Mac Needed)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration"
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+      include_share_extension:
+        description: "Include Share Extension (disable to use only 1 App ID on free Apple ID)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build Unsigned .ipa on macOS
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          xcodebuild -version
+          xcrun --show-sdk-path --sdk iphoneos
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate clean Xcode project
+        run: |
+          if [ "${{ github.event.inputs.include_share_extension }}" = "false" ]; then
+            echo "Building main OmniPDF app only (1 App ID mode for Free Apple ID sideloading)..."
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("project.yml")
+          txt = p.read_text()
+          idx = txt.find("    dependencies:")
+          ext_idx = txt.find("\n  OmniPDFShareExtension:")
+          if idx != -1 and ext_idx != -1:
+              txt = txt[:idx] + "\n"
+              p.write_text(txt)
+          PY
+          fi
+          xcodegen generate
+
+      - name: Build OmniPDF (Unsigned for iOS & iPadOS)
+        env:
+          BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
+        run: |
+          xcodebuild \
+            -project OmniPDF.xcodeproj \
+            -scheme OmniPDF \
+            -configuration "$BUILD_CONFIG" \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Package .ipa for Sideloadly / AltStore / SideStore
+        env:
+          BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
+        run: |
+          APP_PATH="build/Build/Products/${BUILD_CONFIG}-iphoneos/OmniPDF.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: OmniPDF.app not found at $APP_PATH"
+            exit 1
+          fi
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist
+          zip -r -9 ../OmniPDF-unsigned.ipa Payload
+          cd ..
+          ls -lh OmniPDF-unsigned.ipa
+
+      - name: Upload OmniPDF-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmniPDF-iOS-iPadOS-IPA
+          path: OmniPDF-unsigned.ipa
+          retention-days: 90
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: OmniPDF-unsigned.ipa
+          generate_release_notes: true
