@@ -1,0 +1,24 @@
+# Changelog
+
+Semua perubahan penting pada proyek **OmniPDF** dicatat di dokumen ini mengikuti format [Keep a Changelog](https://keepachangelog.com/id-ID/1.1.0/).
+
+## [1.0.0] - 2026-12-27
+
+### Added
+- **UI/UX Adaptif Bergaya iLovePDF untuk iOS 17+ & iPadOS 17+**:
+  - Header navigasi cepat + 2-pane split workspace + keyboard shortcuts (`⌘M`, `⌘E`, `⌘K`, `⇧⌘P`) di **iPadOS**.
+  - Grid tool 2 kolom + Tab Bar bawah 4 menu (**Tools**, **Files**, **Scan**, **Convert**) di **iOS**.
+  - 24 tool berkode warna kategori dengan pencarian instan dan layar selesai (*ResultDoneView*) bergaya iLovePDF lengkap dengan *tool chaining*.
+- **PDF Studio & Editor Native (100% On-Device)**:
+  - Merge PDF (termasuk auto-konversi gambar/teks ke halaman PDF), Split PDF by range, Organize, Rotate 90°, Crop margins, sisipkan halaman kosong, dan penomoran halaman.
+  - Compress PDF dengan 3 preset (**Extreme 72 DPI**, **Recommended 150 DPI**, **Less 300 DPI**).
+  - Edit PDF dengan **Apple PencilKit** (`PKCanvasView` + `PKToolPicker`), tambah teks, pad tanda tangan, **Permanent Redaction** (rasterisasi permanen), dan Watermark.
+  - Document Scanner via **VisionKit** + **Apple Vision OCR** multi-bahasa yang menghasilkan PDF *searchable*.
+  - Security Suite: enkripsi password **AES-256**, Unlock PDF, hapus metadata & flatten, serta **Face ID / Touch ID Vault**.
+- **Universal File Converter (45+ Format)**:
+  - On-Device: Gambar (`HEIC/JPG/PNG/TIFF/BMP/GIF/PDF` + EXIF strip), Video (`MOV/MP4/M4V/GIF` + ekstrak audio), Audio (`M4A/WAV/AIFF/CAF/M4R Ringtone`), Dokumen (`HTML/MD/RTF/TXT/PDF`), Data (`JSON/YAML/XML/CSV/TOML/Base64`), Arsip (`ZIP/TAR/GZ/LZFSE`), dan 3D (`USDZ/OBJ/STL/PLY`).
+  - Optional Hybrid Cloud Worker (`OptionalCloudWorker/`): Docker container dengan LibreOffice, FFmpeg, Pandoc, Calibre, Ghostscript, dan ImageMagick untuk format proprietary/berat (`DOCX/XLSX/PPTX/EPUB/MKV/MP3/7Z/RAR`).
+- **Integrasi Sistem Apple & CI/CD**:
+  - `OmniPDFShareExtension` (Share Sheet dari Files, Photos, Mail, Safari, WhatsApp).
+  - `OmniPDFShortcuts` (`AppIntents` untuk Apple Shortcuts).
+  - GitHub Actions workflow (`build-ios-ipa.yml`) untuk build otomatis `OmniPDF-unsigned.ipa` di runner `macos-15` tanpa memerlukan Mac.
